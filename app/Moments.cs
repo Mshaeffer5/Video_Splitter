@@ -249,6 +249,19 @@ public class VsSignalJob
             try { if (errTask.Wait(3000)) err = errTask.Result.Trim(); } catch { }
             throw new Exception("Couldn't read the soundtrack. " + err);
         }
+        // ffmpeg gave up part way (a damaged stretch of the file): the rest
+        // would be scored as silence and quietly never picked, so say so.
+        int exit = 0;
+        try { if (proc.HasExited) exit = proc.ExitCode; } catch { }
+        if (exit != 0 && expected > 0 && total < expected * 0.97)
+        {
+            string err = "";
+            try { if (errTask.Wait(3000)) err = errTask.Result.Trim(); } catch { }
+            if (err.Length > 300) err = err.Substring(0, 300);
+            throw new Exception(string.Format(
+                "The soundtrack could only be read up to {0:0} of {1:0} minutes - the file may be damaged there. {2}",
+                total / (double)Rate / 60.0, duration / 60.0, err));
+        }
         HasAudio = true;
 
         status = "Looking for laughter in the sound...";

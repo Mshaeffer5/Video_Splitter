@@ -337,20 +337,65 @@ function Get-SafeStem {
     return $clean
 }
 
+function Get-TextHead {
+    <#  The first $Length characters, never splitting an emoji or other
+        two-part character down the middle.  #>
+    param([string]$Text, [int]$Length)
+    if ($Text.Length -le $Length) { return $Text }
+    $cut = [Math]::Max(1, $Length)
+    if ([char]::IsHighSurrogate($Text[$cut - 1])) { $cut-- }
+    return $Text.Substring(0, $cut)
+}
+
+function Get-YouTubeTag {
+    <#  The " [videoid]" yt-dlp puts at the end of a name, or ''.  #>
+    param([string]$Stem)
+    if (-not $Stem) { return '' }
+    $m = [regex]::Match($Stem, '\[[A-Za-z0-9_-]{11}\]$')
+    if ($m.Success) { return $m.Value }
+    return ''
+}
+
 function Get-ShortFolderName {
     <#  The folder each run is saved in: the first 20 characters of the video's
         name, made safe for Windows. "I Am Not Responsible For Any Slurs..."
-        becomes "I Am Not Responsible".  #>
+        becomes "I Am Not Responsible".
+
+        Streams often share a long title prefix ("Doublelift | Ranked Day 1",
+        "... Day 2"), and two of them must never land in one folder, so a
+        shortened name gets a tag that tells them apart: the YouTube id when
+        the name has one, otherwise a short code made from the full name.  #>
     param([string]$Stem, [int]$Length = 20)
     $safe = Get-SafeStem $Stem
-    if ($safe.Length -gt $Length) {
-        $cut = $Length
-        # Never split an emoji or other two-part character down the middle.
-        if ([char]::IsHighSurrogate($safe[$cut - 1])) { $cut-- }
-        $safe = $safe.Substring(0, $cut)
+    if ($safe.Length -le $Length) { return $safe }
+    # Round brackets, not the square ones in the file names: PowerShell
+    # reads [ ] in a folder path as a wildcard.
+    $tag = (Get-YouTubeTag $safe).Replace('[', '(').Replace(']', ')')
+    if (-not $tag) {
+        $md5 = [System.Security.Cryptography.MD5]::Create()
+        try {
+            $hash = $md5.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($safe))
+        } finally { $md5.Dispose() }
+        $tag = '~' + (($hash[0..2] | ForEach-Object { $_.ToString('x2') }) -join '')
     }
     # Trimming can expose a trailing space or dot, which Windows drops.
-    return (Get-SafeStem $safe)
+    $head = Get-SafeStem (Get-TextHead $safe $Length)
+    return ($head + ' ' + $tag)
+}
+
+function Get-OutputStem {
+    <#  The video's name as used at the front of every file the app writes.
+        A YouTube title can run to 150 characters, and Windows refuses paths
+        past 260 - so a long name is cut to 80, keeping its [videoid].  #>
+    param([string]$Stem, [int]$Length = 80)
+    $safe = Get-SafeStem $Stem
+    if ($safe.Length -le $Length) { return $safe }
+    $tag = Get-YouTubeTag $safe
+    if ($tag) {
+        $head = Get-SafeStem (Get-TextHead $safe ($Length - $tag.Length - 1))
+        return ($head + ' ' + $tag)
+    }
+    return (Get-SafeStem (Get-TextHead $safe $Length))
 }
 
 function Get-PieceFiles {
@@ -429,11 +474,13 @@ function New-SplitProcess {
         throw "That folder can't be written to. Pick a different one:`r`n$OutDir"
     }
 
-    $stem = Get-SafeStem $Info.Stem
+    $stem = Get-OutputStem $Info.Stem
     # ffmpeg's segment muxer reads '%' in the output name as a format
     # specifier, so a file called "50% off promo.mp4" would make it refuse to
     # start. Doubling it up gives a single literal '%' in the real filename.
-    $pattern = Join-Path $OutDir ($stem.Replace('%', '%%') + '_part%02d.' + $ext)
+    # The pattern is only the file name - ffmpeg runs inside $OutDir - because
+    # the folder is named after the video too, and may hold a '%' of its own.
+    $pattern = $stem.Replace('%', '%%') + '_part%02d.' + $ext
 
     # A previous run may have left more pieces than this one will write (say
     # 20 before, 10 now). Those extras would be counted during verification,
@@ -722,6 +769,57 @@ function Export-PieceAudio {
 }
 
 # ---------------------------------------------------------------------------
+#  Checking downloads against their published SHA-256 checksums
+# ---------------------------------------------------------------------------
+
+function Get-WebText {
+    <#  A small text file off the web, or '' if it can't be had.  #>
+    param([string]$Url)
+    $client = $null
+    try {
+        try {
+            [Net.ServicePointManager]::SecurityProtocol =
+                [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        } catch { }
+        $client = New-Object System.Net.WebClient
+        $client.Headers.Add('User-Agent', 'VideoSplitter')
+        $client.Encoding = [System.Text.Encoding]::UTF8
+        return [string]$client.DownloadString($Url)
+    } catch {
+        return ''
+    } finally {
+        if ($client) { $client.Dispose() }
+    }
+}
+
+function Find-Sha256 {
+    <#  The SHA-256 for $FileName in a checksum list ("<hash>  <name>" per
+        line), or a bare hash when $FileName is ''. '' if it isn't there.  #>
+    param([string]$Text, [string]$FileName = '')
+    if (-not $Text) { return '' }
+    foreach ($line in ($Text -split "`r?`n")) {
+        $m = [regex]::Match($line, '^\s*(?:sha256:)?([0-9a-fA-F]{64})(?:\s+\*?(.*))?\s*$')
+        if (-not $m.Success) { continue }
+        $name = $m.Groups[2].Value.Trim()
+        if (-not $FileName -or -not $name -or $name -ieq $FileName -or $name.EndsWith('/' + $FileName)) {
+            return $m.Groups[1].Value.ToLowerInvariant()
+        }
+    }
+    return ''
+}
+
+function Test-Sha256 {
+    <#  Throws if $Path doesn't match $Expected. With no checksum to go on
+        ($Expected = '') there is nothing to check, and it passes.  #>
+    param([string]$Path, [string]$Expected, [string]$What)
+    if (-not $Expected) { return }
+    $got = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($got -ne $Expected.ToLowerInvariant()) {
+        throw ("The {0} download didn't match its published checksum, so it wasn't used. Please try again later." -f $What)
+    }
+}
+
+# ---------------------------------------------------------------------------
 #  First-run FFmpeg install
 # ---------------------------------------------------------------------------
 
@@ -787,6 +885,10 @@ function Install-FFmpeg {
                     }
                 }
             }
+            $out.Dispose(); $out = $null
+            # gyan.dev publishes a .sha256 beside each build.
+            $sum = Find-Sha256 (Get-WebText ($url + '.sha256'))
+            Test-Sha256 -Path $zip -Expected $sum -What 'video engine'
             $downloaded = $true
         } catch {
             $lastError = $_.Exception.Message
@@ -804,29 +906,32 @@ function Install-FFmpeg {
                "`r`n`r`nDetails: $lastError")
     }
 
-    & $report 88 'Unpacking...'
-    $extract = Join-Path $tmp 'x'
-    New-Item -ItemType Directory -Force -Path $extract | Out-Null
-    try {
-        Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
-        [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $extract)
-    } catch {
-        Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
-    }
-
-    & $report 95 'Installing...'
-    New-Item -ItemType Directory -Force -Path $binDir | Out-Null
     $copied = 0
-    foreach ($want in @((Get-ToolExeName 'ffmpeg'), (Get-ToolExeName 'ffprobe'))) {
-        $hit = Get-ChildItem -LiteralPath $extract -Filter $want -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { -not $_.PSIsContainer } | Select-Object -First 1
-        if ($hit) {
-            Copy-Item -LiteralPath $hit.FullName -Destination (Join-Path $binDir $want) -Force
-            $copied++
+    try {
+        & $report 88 'Unpacking...'
+        $extract = Join-Path $tmp 'x'
+        New-Item -ItemType Directory -Force -Path $extract | Out-Null
+        try {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $extract)
+        } catch {
+            Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
         }
-    }
 
-    Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        & $report 95 'Installing...'
+        New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+        foreach ($want in @((Get-ToolExeName 'ffmpeg'), (Get-ToolExeName 'ffprobe'))) {
+            $hit = Get-ChildItem -LiteralPath $extract -Filter $want -Recurse -ErrorAction SilentlyContinue |
+                Where-Object { -not $_.PSIsContainer } | Select-Object -First 1
+            if ($hit) {
+                Copy-Item -LiteralPath $hit.FullName -Destination (Join-Path $binDir $want) -Force
+                $copied++
+            }
+        }
+    } finally {
+        # A failed unpack must not leave 100+ MB behind in the temp folder.
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
 
     if ($copied -lt 2) {
         throw ("The download finished but didn't contain what was expected." +
@@ -961,8 +1066,10 @@ function New-ClipPlan {
     param(
         [Parameter(Mandatory = $true)]$Rows,        # objects with Start / End / Name
         [Parameter(Mandatory = $true)]$Info,
-        [ValidateSet('video', 'audio', 'both')][string]$Output = 'video'
+        [ValidateSet('video', 'audio', 'both')][string]$Output = 'video',
+        [int]$StartNumber = 1
     )
+    if ($StartNumber -lt 1) { $StartNumber = 1 }
 
     $clips = @()
     $errors = @()
@@ -1009,7 +1116,7 @@ function New-ClipPlan {
             Start    = $start
             End      = $end
             Duration = $end - $start
-            Label    = (Get-SafeStem -Stem $name.Trim() -Fallback '')
+            Label    = (Get-SafeStem -Stem (Get-TextHead $name.Trim() 40) -Fallback '')
             Trimmed  = $trimmed
             File     = ''              # the main file: .mp4, or audio when audio-only
             Audio    = ''              # the matching audio file, "both" only
@@ -1024,8 +1131,11 @@ function New-ClipPlan {
     }
 
     # Give every clip its filename now, so names are stable and unique.
+    # -StartNumber carries on from clips an earlier run left in the folder.
+    $stem = Get-OutputStem $Info.Stem
     foreach ($c in $clips) {
-        $base = '{0}_clip{1:00}' -f (Get-SafeStem $Info.Stem), $c.Number
+        $c.Number = $c.Number + $StartNumber - 1
+        $base = '{0}_clip{1:00}' -f $stem, $c.Number
         if ($c.Label) { $base = $base + '_' + $c.Label }
         if ($Output -eq 'audio') {
             $c.File = $base + '.' + $Info.AudioExt
@@ -1036,6 +1146,33 @@ function New-ClipPlan {
     }
 
     return [PSCustomObject]@{ Clips = @($clips); Errors = @($errors) }
+}
+
+function Get-ClipConflicts {
+    <#  The files a clip plan would write that are already in $OutDir.  #>
+    param([Parameter(Mandatory = $true)]$Plan, [Parameter(Mandatory = $true)][string]$OutDir)
+    $hits = @()
+    if (-not (Test-Path -LiteralPath $OutDir -PathType Container)) { return $hits }
+    foreach ($c in $Plan.Clips) {
+        foreach ($name in @($c.File, $c.Audio)) {
+            if ($name -and (Test-Path -LiteralPath (Join-Path $OutDir $name) -PathType Leaf)) { $hits += $name }
+        }
+    }
+    return $hits
+}
+
+function Get-NextClipNumber {
+    <#  One past the highest clip number already in $OutDir for this video,
+        so a new run can be saved alongside an earlier one.  #>
+    param([Parameter(Mandatory = $true)][string]$OutDir, [Parameter(Mandatory = $true)]$Info)
+    $stem = Get-OutputStem $Info.Stem
+    $rx = '^' + [regex]::Escape($stem) + '_clip(\d{2,})'
+    $top = 0
+    foreach ($f in @(Get-ChildItem -LiteralPath $OutDir -Filter ($stem + '_clip*') -ErrorAction SilentlyContinue)) {
+        $m = [regex]::Match($f.Name, $rx)
+        if ($m.Success) { $top = [Math]::Max($top, [int]$m.Groups[1].Value) }
+    }
+    return ($top + 1)
 }
 
 function New-ClipJob {
@@ -1071,20 +1208,10 @@ function New-ClipJob {
     $totalSeconds = 0.0
     foreach ($c in $Clips) { $totalSeconds += $c.Duration }
 
-    # A previous run may have left clips this one won't overwrite (say 20
-    # before, 5 now). Note them, but only delete once ffmpeg is really going.
-    $willWrite = @{}
-    foreach ($c in $Clips) {
-        $willWrite[$c.File] = $true
-        if ($c.Audio) { $willWrite[$c.Audio] = $true }
-    }
-    $stemPrefix = (Get-SafeStem $Info.Stem) + '_clip'
+    # Clips from an earlier run are never swept away: each one is checked on
+    # its own, so they can't confuse this run, and they are somebody's work.
+    # (The window asks before a run would overwrite any of them.)
     $stale = @()
-    foreach ($e in (Get-OutputExts -Info $Info -Output $Output)) {
-        $stale += @(Get-ChildItem -LiteralPath $OutDir -Filter ($stemPrefix + '*.' + $e) -ErrorAction SilentlyContinue |
-            Where-Object { -not $_.PSIsContainer -and $_.Name -match '_clip\d{2}' -and -not $willWrite.ContainsKey($_.Name) } |
-            ForEach-Object { $_.FullName })
-    }
 
     return [PSCustomObject]@{
         Output       = $Output
@@ -1406,14 +1533,16 @@ function ConvertFrom-PastedRows {
     <#  Turns whatever is on the clipboard into Start / End / Name rows.
         Copes with Excel columns (tabs), CSV, and plain lines like
         "0:10 - 0:25 Opening remarks" or "0:10 to 0:25".  #>
-    param([string]$Text)
+    param([string]$Text, [double]$Duration = 0)
 
     $rows = @()
     $script:LastPasteSkipped = 0
     if (-not $Text) { return $rows }
 
     foreach ($rawLine in ($Text -split "`r`n|`n|`r")) {
-        $line = $rawLine.Trim()
+        # Word processors and YouTube descriptions turn "-" into an en or em
+        # dash (or a minus sign); all of them mean "to" here.
+        $line = ($rawLine -replace '[\u2010-\u2015\u2212]', '-').Trim()
         if (-not $line) { continue }
 
         $fields = $null
@@ -1446,13 +1575,34 @@ function ConvertFrom-PastedRows {
         }
 
         # Skip a header row like "Start | End | Name"
-        if ((ConvertFrom-TimeText $start) -eq $null -and (ConvertFrom-TimeText $end) -eq $null) {
+        $startOk = $null -ne (ConvertFrom-TimeText $start)
+        $endOk = $null -ne (ConvertFrom-TimeText $end)
+        if (-not $startOk -and -not $endOk) {
             continue
         }
 
-        $rows += [PSCustomObject]@{ Start = $start; End = $end; Name = $name }
+        # A chapter line - "1:23 Baron fight", or "1:23 - Baron fight" - has a
+        # start and a name but no end. Its end is filled in below.
+        $open = $false
+        if ($startOk -and -not $endOk -and $end -notmatch '^[\d:.,]+$') {
+            $name = (($end + ' ' + $name).Trim() -replace '^[-|:]\s*', '').Trim()
+            $end = ''
+            $open = $true
+        }
+
+        $rows += [PSCustomObject]@{ Start = $start; End = $end; Name = $name; Open = $open }
     }
-    return $rows
+
+    # Chapters run until the next one starts, the last one to the end.
+    for ($i = 0; $i -lt $rows.Count; $i++) {
+        if (-not $rows[$i].Open) { continue }
+        if ($i + 1 -lt $rows.Count) {
+            $rows[$i].End = $rows[$i + 1].Start
+        } elseif ($Duration -gt 0) {
+            $rows[$i].End = Format-TimeText $Duration
+        }
+    }
+    return @($rows | ForEach-Object { [PSCustomObject]@{ Start = $_.Start; End = $_.End; Name = $_.Name } })
 }
 
 function Stop-ClipJob {
@@ -1494,4 +1644,214 @@ function Get-ClipError {
         }
         return ''
     } catch { return '' }
+}
+
+# ===========================================================================
+#  Vertical 9:16 copies, for Shorts, TikTok and Reels
+#  The one feature that re-encodes: turning a wide picture tall can't be
+#  done by copying. 1080 x 1920 H.264 + AAC, which every phone app takes.
+#    crop   fills the frame by cutting the sides (choose which part to keep)
+#    blur   the whole picture, on a blurred, zoomed copy of itself
+#    bars   the whole picture, with black above and below
+# ===========================================================================
+
+function Get-VerticalGraph {
+    <#  The ffmpeg filter graph for a style. $Position is where the crop
+        sits, 0 (left edge) to 1 (right edge).  #>
+    param([string]$Style = 'crop', [double]$Position = 0.5)
+    $pos = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.###}',
+        [Math]::Max(0.0, [Math]::Min(1.0, $Position)))
+    switch ($Style) {
+        'blur' {
+            # The background is blurred small, then scaled up: same look, a
+            # fraction of the work.
+            return ('[0:v]split=2[bg][fg];' +
+                '[bg]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=10:2,scale=1080:1920[bgb];' +
+                '[fg]scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2[fgs];' +
+                '[bgb][fgs]overlay=(W-w)/2:(H-h)/2,setsar=1[v]')
+        }
+        'bars' {
+            return ('[0:v]scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2,' +
+                'pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1[v]')
+        }
+    }
+    return ("[0:v]crop=w='min(iw,ih*9/16)':h='min(ih,iw*16/9)':x='(iw-ow)*" + $pos +
+        "':y='(ih-oh)/2',scale=1080:1920,setsar=1[v]")
+}
+
+function Get-FreeFileName {
+    <#  $Dir\$Base.$Ext, or "$Base (2).$Ext" and so on if that is taken.  #>
+    param([string]$Dir, [string]$Base, [string]$Ext)
+    $p = Join-Path $Dir ($Base + '.' + $Ext)
+    $n = 2
+    while (Test-Path -LiteralPath $p) {
+        $p = Join-Path $Dir ('{0} ({1}).{2}' -f $Base, $n, $Ext)
+        $n++
+    }
+    return $p
+}
+
+function Read-ProgressSeconds {
+    <#  How far an ffmpeg run has got, from its -progress file. 0 if unknown.  #>
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return 0.0 }
+    try {
+        $stream = [System.IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite')
+        try {
+            if ($stream.Length -gt 8192) { [void]$stream.Seek(-8192, [System.IO.SeekOrigin]::End) }
+            $text = (New-Object System.IO.StreamReader($stream)).ReadToEnd()
+        } finally { $stream.Dispose() }
+        $hits = [regex]::Matches($text, 'out_time_ms=(\d+)')
+        if ($hits.Count -gt 0) { return [double]$hits[$hits.Count - 1].Groups[1].Value / 1000000.0 }
+    } catch { }
+    return 0.0
+}
+
+function New-VerticalJob {
+    <#  Plans a run over one or more videos. $OutDir '' saves each copy next
+        to its video. $Start / $End (seconds, $End 0 = to the end) only apply
+        to a single video. $Quality: 'fast' or 'best'.  #>
+    param(
+        [Parameter(Mandatory = $true)][string]$FFmpeg,
+        [Parameter(Mandatory = $true)][string]$FFProbe,
+        [Parameter(Mandatory = $true)][string[]]$Inputs,
+        [ValidateSet('crop', 'blur', 'bars')][string]$Style = 'crop',
+        [double]$Position = 0.5,
+        [ValidateSet('fast', 'best')][string]$Quality = 'fast',
+        [string]$OutDir = '',
+        [double]$Start = 0,
+        [double]$End = 0,
+        [Parameter(Mandatory = $true)][string]$WorkDir
+    )
+    if (-not (Test-Path -LiteralPath $FFmpeg -PathType Leaf)) {
+        throw "The video engine has gone missing. Close the app and open it again to reinstall it."
+    }
+    New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+    if ($OutDir) { New-Item -ItemType Directory -Force -Path $OutDir | Out-Null }
+    $items = @()
+    $total = 0.0
+    $taken = @{}
+    foreach ($p in $Inputs) {
+        $info = Get-VideoInfo -FFProbe $FFProbe -Path $p
+        if ($info.Width -le 0) { throw ("This file has no picture to turn vertical:`r`n" + $info.Name) }
+        $s = 0.0
+        $len = $info.Duration
+        if ($Inputs.Count -eq 1 -and ($Start -gt 0 -or $End -gt 0)) {
+            $e = $info.Duration
+            if ($End -gt 0) { $e = [Math]::Min($End, $info.Duration) }
+            if ($Start -ge $e) { throw 'The end time has to come after the start, inside the video.' }
+            $s = $Start
+            $len = $e - $s
+        }
+        $dir = $OutDir
+        if (-not $dir) { $dir = Split-Path -Parent $info.Path }
+        $base = (Get-OutputStem $info.Stem) + '_vertical'
+        if ($s -gt 0 -or $len -lt $info.Duration - 0.5) { $base += '_' + (Format-MomentStamp $s) }
+        $out = Get-FreeFileName $dir $base 'mp4'
+        while ($taken.ContainsKey($out)) { $base += '_'; $out = Get-FreeFileName $dir $base 'mp4' }
+        $taken[$out] = $true
+        $items += [PSCustomObject]@{ Info = $info; Start = $s; Length = $len; Out = $out; Ok = $false; Actual = 0.0; Bytes = 0; Error = '' }
+        $total += $len
+    }
+    $crf = '21'; $preset = 'veryfast'
+    if ($Quality -eq 'best') { $crf = '18'; $preset = 'slow' }
+    return [PSCustomObject]@{
+        FFmpeg = $FFmpeg; FFProbe = $FFProbe; WorkDir = $WorkDir
+        Graph = (Get-VerticalGraph -Style $Style -Position $Position); Crf = $crf; Preset = $preset
+        Items = $items; Total = $items.Count; TotalSeconds = $total; DoneSeconds = 0.0
+        Index = -1; Process = $null; ErrorTask = $null; ProgressFile = ''
+        StartedAt = [DateTime]::UtcNow
+    }
+}
+
+function Start-NextVertical {
+    <#  Starts the next video. Returns $false when there are none left.  #>
+    param([Parameter(Mandatory = $true)]$Job)
+    $Job.Index = $Job.Index + 1
+    if ($Job.Index -ge $Job.Total) { return $false }
+    $it = $Job.Items[$Job.Index]
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $Job.ProgressFile = Join-Path $Job.WorkDir ('vertical_' + [Guid]::NewGuid().ToString('N') + '.txt')
+    $argList = @('-hide_banner', '-nostdin', '-y')
+    # Seeking before the input is exact when the picture is re-encoded.
+    if ($it.Start -gt 0) { $argList += @('-ss', [string]::Format($inv, '{0:F3}', $it.Start)) }
+    $argList += @('-i', $it.Info.Path,
+        '-t', [string]::Format($inv, '{0:F3}', $it.Length),
+        '-filter_complex', $Job.Graph,
+        '-map', '[v]')
+    if ($it.Info.HasAudio) { $argList += @('-map', '0:a:0', '-c:a', 'aac', '-b:a', '192k') }
+    $argList += @('-c:v', 'libx264', '-preset', $Job.Preset, '-crf', $Job.Crf, '-pix_fmt', 'yuv420p',
+        '-movflags', '+faststart',
+        '-progress', $Job.ProgressFile, '-loglevel', 'error', $it.Out)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Job.FFmpeg
+    $psi.Arguments = ConvertTo-ArgString $argList
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardError = $true
+    $psi.WorkingDirectory = $Job.WorkDir
+    $Job.Process = [System.Diagnostics.Process]::Start($psi)
+    $Job.ErrorTask = $Job.Process.StandardError.ReadToEndAsync()
+    return $true
+}
+
+function Read-VerticalProgress {
+    param([Parameter(Mandatory = $true)]$Job)
+    $inItem = Read-ProgressSeconds $Job.ProgressFile
+    if ($Job.Index -ge 0 -and $Job.Index -lt $Job.Total) {
+        $inItem = [Math]::Min($inItem, $Job.Items[$Job.Index].Length)
+    }
+    $pct = 0.0
+    if ($Job.TotalSeconds -gt 0) {
+        $pct = [Math]::Min(100.0, [Math]::Max(0.0, (($Job.DoneSeconds + $inItem) / $Job.TotalSeconds) * 100.0))
+    }
+    $elapsed = ([DateTime]::UtcNow - $Job.StartedAt).TotalSeconds
+    $eta = 0.0
+    if ($pct -gt 1.0 -and $pct -lt 100.0) { $eta = ($elapsed / $pct) * (100.0 - $pct) }
+    $running = $false
+    if ($Job.Process) { try { $running = -not $Job.Process.HasExited } catch { $running = $false } }
+    return [PSCustomObject]@{ Percent = $pct; Eta = $eta; Number = [Math]::Min($Job.Total, $Job.Index + 1); Running = $running }
+}
+
+function Complete-Vertical {
+    <#  Records how the video that just finished turned out.  #>
+    param([Parameter(Mandatory = $true)]$Job)
+    if ($Job.Index -lt 0 -or $Job.Index -ge $Job.Total) { return }
+    $it = $Job.Items[$Job.Index]
+    $exit = -1
+    try { $Job.Process.WaitForExit(10000) | Out-Null; $exit = $Job.Process.ExitCode } catch { }
+    $err = ''
+    try { if ($Job.ErrorTask -and $Job.ErrorTask.Wait(3000)) { $err = ([string]$Job.ErrorTask.Result).Trim() } } catch { }
+    if ($exit -eq 0 -and (Test-Path -LiteralPath $it.Out -PathType Leaf)) {
+        try {
+            $vi = Get-VideoInfo -FFProbe $Job.FFProbe -Path $it.Out
+            $it.Actual = $vi.Duration
+            $it.Bytes = $vi.SizeBytes
+            $it.Ok = ([Math]::Abs($vi.Duration - $it.Length) -le 1.0)
+            if (-not $it.Ok) { $it.Error = ('it came out {0} instead of {1}' -f (Format-HMS $vi.Duration), (Format-HMS $it.Length)) }
+        } catch { $it.Error = 'the result could not be read back' }
+    } else {
+        $it.Error = 'the video engine reported an error'
+        if ($err) { $it.Error += ': ' + (($err -split "`r`n|`n")[0]) }
+        Remove-Item -LiteralPath $it.Out -Force -ErrorAction SilentlyContinue
+    }
+    $Job.DoneSeconds = $Job.DoneSeconds + $it.Length
+    Remove-Item -LiteralPath $Job.ProgressFile -Force -ErrorAction SilentlyContinue
+    try { $Job.Process.Dispose() } catch { }
+    $Job.Process = $null
+    $Job.ErrorTask = $null
+    $Job.ProgressFile = ''
+}
+
+function Stop-VerticalJob {
+    <#  Stops the run; the half-made copy is deleted, finished ones kept.  #>
+    param([Parameter(Mandatory = $true)]$Job)
+    $wasRunning = $false
+    try { if ($Job.Process -and -not $Job.Process.HasExited) { $wasRunning = $true; $Job.Process.Kill() } } catch { }
+    try { if ($Job.Process) { $Job.Process.WaitForExit(5000) | Out-Null; $Job.Process.Dispose() } } catch { }
+    $Job.Process = $null
+    if ($wasRunning -and $Job.Index -ge 0 -and $Job.Index -lt $Job.Total) {
+        Remove-Item -LiteralPath $Job.Items[$Job.Index].Out -Force -ErrorAction SilentlyContinue
+    }
+    if ($Job.ProgressFile) { Remove-Item -LiteralPath $Job.ProgressFile -Force -ErrorAction SilentlyContinue }
 }

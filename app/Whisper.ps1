@@ -17,27 +17,44 @@
 # ============================================================================
 
 # --- where whisper.cpp comes from ------------------------------------------
-# The newest release that carries the Windows x64 CPU build is looked up on
-# GitHub first. These are the fallbacks if that lookup fails (checked Dec 2026:
-# the v1.9.x tags themselves no longer carry Windows binaries, the bNNNN
-# builds do).
+# The newest build is looked up on GitHub first. These are the fallbacks if
+# that lookup fails (checked Dec 2026: the v1.9.x tags themselves no longer
+# carry Windows binaries, the bNNNN builds - marked pre-release - do).
+#   CPU   whisper-bin-x64.zip                   about 9 MB, runs anywhere
+#   GPU   whisper-bin-win-cuda-12.4.0-x64.zip   about 650 MB, NVIDIA cards,
+#         many times faster. It carries NVIDIA's CUDA libraries, hence the size.
 $script:WhisperZipName = 'whisper-bin-x64.zip'
+$script:WhisperGpuZipName = 'whisper-bin-win-cuda-12.4.0-x64.zip'
+$script:WhisperGpuSizeMB = 653
 $script:WhisperReleasesApi = 'https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=20'
-$script:WhisperZipFallbacks = @(
-    'https://github.com/ggml-org/whisper.cpp/releases/download/b5454/whisper-bin-x64.zip',
-    'https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.2/whisper-bin-x64.zip'
-)
+$script:WhisperReleaseBase = 'https://github.com/ggml-org/whisper.cpp/releases/download/'
+$script:WhisperFallbackTags = @('b5454', 'v1.9.2')
 $script:WhisperModelBase = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/'
+$script:WhisperModelApi = 'https://huggingface.co/api/models/ggerganov/whisper.cpp/tree/main'
 
-# Speed factor = rough processing time per second of audio on an 8-thread
-# CPU. Balanced works out at about 1-2 hours for 6 hours of audio.
+# Voice detection: a tiny model (under 1 MB) that finds where someone is
+# talking, so whisper skips silence and music - which is where it makes up
+# text ("Thank you for watching!") on a long stream.
+$script:WhisperVadFile = 'ggml-silero-v6.2.0.bin'
+$script:WhisperVadUrl = 'https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin'
+$script:WhisperVadApi = 'https://huggingface.co/api/models/ggml-org/whisper-vad/tree/main'
+
+# Factor = rough processing time per second of audio on an 8-thread CPU;
+# GpuFactor the same on a mid-range NVIDIA card. Balanced works out at about
+# 1-2 hours for 6 hours of audio on the CPU, and minutes on the card.
+# Best is large-v3-turbo: near the largest model's accuracy, much quicker.
+# It is the 5-bit (q5_0) copy, a third the size, with almost no loss.
 $script:WhisperModels = [ordered]@{
-    fast     = [PSCustomObject]@{ Key = 'fast';     Name = 'Fast';     Model = 'base.en';   File = 'ggml-base.en.bin';   SizeMB = 148;  Factor = 0.08 }
-    balanced = [PSCustomObject]@{ Key = 'balanced'; Name = 'Balanced'; Model = 'small.en';  File = 'ggml-small.en.bin';  SizeMB = 488;  Factor = 0.25 }
-    accurate = [PSCustomObject]@{ Key = 'accurate'; Name = 'Accurate'; Model = 'medium.en'; File = 'ggml-medium.en.bin'; SizeMB = 1530; Factor = 0.70 }
+    fast     = [PSCustomObject]@{ Key = 'fast';     Name = 'Fast';     Model = 'base.en';        File = 'ggml-base.en.bin';              SizeMB = 148;  Factor = 0.08; GpuFactor = 0.01 }
+    balanced = [PSCustomObject]@{ Key = 'balanced'; Name = 'Balanced'; Model = 'small.en';       File = 'ggml-small.en.bin';             SizeMB = 488;  Factor = 0.25; GpuFactor = 0.02 }
+    accurate = [PSCustomObject]@{ Key = 'accurate'; Name = 'Accurate'; Model = 'medium.en';      File = 'ggml-medium.en.bin';            SizeMB = 1530; Factor = 0.70; GpuFactor = 0.04 }
+    best     = [PSCustomObject]@{ Key = 'best';     Name = 'Best';     Model = 'large-v3-turbo'; File = 'ggml-large-v3-turbo-q5_0.bin';  SizeMB = 574;  Factor = 0.60; GpuFactor = 0.03 }
 }
 
+# Each piece of sound whisper hears: 30 minutes, plus 30 seconds that run on
+# into the next piece so no sentence is cut in half at the seam.
 $script:WhisperChunkSeconds = 1800
+$script:WhisperOverlapSeconds = 30
 
 # ---------------------------------------------------------------------------
 #  Finding and installing whisper.cpp and its models
@@ -49,10 +66,13 @@ function Get-WhisperDir {
 }
 
 function Find-WhisperCli {
-    <#  whisper-cli.exe anywhere under app\whisper, or $null. Its DLLs sit
-        beside it, so it is run from where it is.  #>
-    param([Parameter(Mandatory = $true)][string]$AppRoot)
-    $dir = Get-WhisperDir $AppRoot
+    <#  whisper-cli.exe for the CPU (app\whisper\bin) or the graphics card
+        (app\whisper\gpu), or $null. Its DLLs sit beside it, so it is run
+        from where it is.  #>
+    param([Parameter(Mandatory = $true)][string]$AppRoot, [switch]$Gpu)
+    $sub = 'bin'
+    if ($Gpu) { $sub = 'gpu' }
+    $dir = Join-Path (Get-WhisperDir $AppRoot) $sub
     if (-not (Test-Path -LiteralPath $dir)) { return $null }
     $hit = Get-ChildItem -LiteralPath $dir -Filter (Get-ToolExeName 'whisper-cli') -Recurse -ErrorAction SilentlyContinue |
         Where-Object { -not $_.PSIsContainer } | Select-Object -First 1
@@ -60,10 +80,32 @@ function Find-WhisperCli {
     return $null
 }
 
+$script:HasNvidia = $null
+function Test-NvidiaGpu {
+    <#  Whether this PC has an NVIDIA graphics card (asked once).  #>
+    if ($null -ne $script:HasNvidia) { return $script:HasNvidia }
+    $script:HasNvidia = $false
+    try {
+        $cards = @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction Stop)
+        $script:HasNvidia = (@($cards | Where-Object { [string]$_.Name -match 'NVIDIA' }).Count -gt 0)
+    } catch {
+        try {
+            $cards = @(Get-WmiObject -Class Win32_VideoController -ErrorAction Stop)
+            $script:HasNvidia = (@($cards | Where-Object { [string]$_.Name -match 'NVIDIA' }).Count -gt 0)
+        } catch { }
+    }
+    return $script:HasNvidia
+}
+
 function Get-WhisperModelPath {
     param([Parameter(Mandatory = $true)][string]$AppRoot, [Parameter(Mandatory = $true)][string]$Key)
     $m = $script:WhisperModels[$Key]
     return (Join-Path (Join-Path (Get-WhisperDir $AppRoot) 'models') $m.File)
+}
+
+function Get-WhisperVadPath {
+    param([Parameter(Mandatory = $true)][string]$AppRoot)
+    return (Join-Path (Join-Path (Get-WhisperDir $AppRoot) 'models') $script:WhisperVadFile)
 }
 
 function Test-WhisperModel {
@@ -75,20 +117,29 @@ function Test-WhisperModel {
     return ((Get-Item -LiteralPath $p).Length -ge $want)
 }
 
+function Test-WhisperVad {
+    param([Parameter(Mandatory = $true)][string]$AppRoot)
+    $p = Get-WhisperVadPath $AppRoot
+    return ((Test-Path -LiteralPath $p -PathType Leaf) -and (Get-Item -LiteralPath $p).Length -ge 500KB)
+}
+
 function Save-WebFile {
     <#  Downloads $Url to $Target through a .part file. $OnProgress is called
         as { param($sofar, $length) } at most every 512 KB; $ShouldStop is
         asked { } the same often and returning $true abandons the download.
-        Returns $true when finished, $false when stopped. Throws on failure.  #>
+        With -Sha256 the finished file must match it. Returns $true when
+        finished, $false when stopped. Throws on failure.  #>
     param(
         [Parameter(Mandatory = $true)][string]$Url,
         [Parameter(Mandatory = $true)][string]$Target,
         [scriptblock]$OnProgress = $null,
-        [scriptblock]$ShouldStop = $null
+        [scriptblock]$ShouldStop = $null,
+        [string]$Sha256 = '',
+        [string]$What = 'speech-to-text'
     )
     try {
         [Net.ServicePointManager]::SecurityProtocol =
-            [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls11
+            [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     } catch { }
 
     $tmp = $Target + '.part'
@@ -127,56 +178,88 @@ function Save-WebFile {
         Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
         return $false
     }
+    try {
+        Test-Sha256 -Path $tmp -Expected $Sha256 -What $What
+    } catch {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        throw
+    }
     if (Test-Path -LiteralPath $Target) { Remove-Item -LiteralPath $Target -Force -ErrorAction SilentlyContinue }
     Move-Item -LiteralPath $tmp -Destination $Target -Force
     return $true
 }
 
 function Get-WhisperZipUrls {
-    <#  Download links for the Windows x64 CPU build, newest first: from
-        GitHub's release list when it answers, then the known fallbacks.  #>
+    <#  Where to get one of whisper.cpp's Windows builds ($Name), newest
+        first, each as @{ Url; Sha256 }: from GitHub's release list when it
+        answers (with the checksum GitHub publishes for each file), then the
+        known fallbacks (no checksum to hand).  #>
+    param([string]$Name = $script:WhisperZipName)
     $urls = @()
     try {
-        [Net.ServicePointManager]::SecurityProtocol =
-            [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls11
+        $json = Get-WebText $script:WhisperReleasesApi
+        if ($json) {
+            Add-Type -AssemblyName System.Web.Extensions
+            $ser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+            $ser.MaxJsonLength = [int]::MaxValue
+            # Pre-releases count: the nightly bNNNN builds are the ones that
+            # carry the Windows downloads.
+            foreach ($rel in @($ser.DeserializeObject($json))) {
+                if (Get-D $rel 'draft' $false) { continue }
+                foreach ($a in @(Get-D $rel 'assets' @())) {
+                    if ([string](Get-D $a 'name' '') -eq $Name) {
+                        $urls += [PSCustomObject]@{
+                            Url = [string](Get-D $a 'browser_download_url' '')
+                            Sha256 = (Find-Sha256 ([string](Get-D $a 'digest' ''))) }
+                    }
+                }
+                if ($urls.Count -gt 0) { break }
+            }
+        }
     } catch { }
-    $client = $null
+    foreach ($tag in $script:WhisperFallbackTags) {
+        $u = $script:WhisperReleaseBase + $tag + '/' + $Name
+        if (@($urls | Where-Object { $_.Url -eq $u }).Count -eq 0) { $urls += [PSCustomObject]@{ Url = $u; Sha256 = '' } }
+    }
+    return @($urls | Where-Object { $_.Url })
+}
+
+function Get-HuggingFaceSha256 {
+    <#  The SHA-256 Hugging Face lists for $File in a repo's file list, or ''.  #>
+    param([string]$ApiUrl, [string]$File)
     try {
-        $client = New-Object System.Net.WebClient
-        $client.Headers.Add('User-Agent', 'VideoSplitter')
-        $client.Encoding = [System.Text.Encoding]::UTF8
-        $json = $client.DownloadString($script:WhisperReleasesApi)
+        $json = Get-WebText $ApiUrl
+        if (-not $json) { return '' }
         Add-Type -AssemblyName System.Web.Extensions
         $ser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
         $ser.MaxJsonLength = [int]::MaxValue
-        foreach ($rel in @($ser.DeserializeObject($json))) {
-            if ((Get-D $rel 'draft' $false) -or (Get-D $rel 'prerelease' $false)) { continue }
-            foreach ($a in @(Get-D $rel 'assets' @())) {
-                if ([string](Get-D $a 'name' '') -eq $script:WhisperZipName) {
-                    $urls += [string](Get-D $a 'browser_download_url' '')
-                }
-            }
-            if ($urls.Count -gt 0) { break }
+        foreach ($f in @($ser.DeserializeObject($json))) {
+            if ([string](Get-D $f 'path' '') -ne $File) { continue }
+            return (Find-Sha256 ([string](Get-D (Get-D $f 'lfs' $null) 'oid' '')))
         }
-    } catch { } finally { if ($client) { $client.Dispose() } }
-    foreach ($u in $script:WhisperZipFallbacks) { if ($urls -notcontains $u) { $urls += $u } }
-    return @($urls | Where-Object { $_ })
+    } catch { }
+    return ''
 }
 
 function Install-WhisperCli {
-    <#  Downloads whisper.cpp's Windows build (about 8 MB) into
-        app\whisper\bin. Returns whisper-cli.exe's path, or $null if stopped.
-        $OnProgress is called as { param($percent, $status) }.  #>
+    <#  Downloads whisper.cpp's Windows build into app\whisper\bin, or with
+        -Gpu the NVIDIA build into app\whisper\gpu. Returns whisper-cli.exe's
+        path, or $null if stopped. $OnProgress is { param($percent, $status) }.  #>
     param(
         [Parameter(Mandatory = $true)][string]$AppRoot,
         [scriptblock]$OnProgress = $null,
-        [scriptblock]$ShouldStop = $null
+        [scriptblock]$ShouldStop = $null,
+        [switch]$Gpu
     )
     # Save-WebFile has its own $OnProgress, and PowerShell looks variables up
     # through the callers, so the window's callback travels under its own name.
     $cliReport = $OnProgress
+    $label = 'speech-to-text engine'
+    $zipName = $script:WhisperZipName
+    $sub = 'bin'
+    if ($Gpu) { $label = 'graphics-card speech-to-text engine'; $zipName = $script:WhisperGpuZipName; $sub = 'gpu' }
     $say = { param([double]$p, [string]$s) if ($cliReport) { & $cliReport $p $s } }
-    & $say 0 'Finding the newest speech-to-text engine (whisper.cpp)...'
+    & $say 0 ('Finding the newest {0} (whisper.cpp)...' -f $label)
 
     $dir = Get-WhisperDir $AppRoot
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -187,13 +270,13 @@ function Install-WhisperCli {
     $done = $false
     $lastError = ''
     try {
-        foreach ($url in (Get-WhisperZipUrls)) {
+        foreach ($src in (Get-WhisperZipUrls -Name $zipName)) {
             try {
-                $ok = Save-WebFile -Url $url -Target $zip -ShouldStop $ShouldStop -OnProgress {
+                $ok = Save-WebFile -Url $src.Url -Target $zip -ShouldStop $ShouldStop -Sha256 $src.Sha256 -What $label -OnProgress {
                     param($sofar, $length)
                     $pct = 40.0
                     if ($length -gt 0) { $pct = ($sofar / $length) * 90.0 }
-                    & $say $pct ('Downloading the speech-to-text engine   {0}' -f (Format-Size $sofar))
+                    & $say $pct ('Downloading the {0}   {1}' -f $label, (Format-Size $sofar))
                 }
                 if (-not $ok) { return $null }
                 $done = $true
@@ -208,7 +291,7 @@ function Install-WhisperCli {
         }
 
         & $say 92 'Unpacking...'
-        $bin = Join-Path $dir 'bin'
+        $bin = Join-Path $dir $sub
         if (Test-Path -LiteralPath $bin) { Remove-Item -LiteralPath $bin -Recurse -Force -ErrorAction SilentlyContinue }
         New-Item -ItemType Directory -Force -Path $bin | Out-Null
         try {
@@ -221,39 +304,52 @@ function Install-WhisperCli {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
 
-    $cli = Find-WhisperCli -AppRoot $AppRoot
+    $cli = Find-WhisperCli -AppRoot $AppRoot -Gpu:$Gpu
     if (-not $cli) {
         throw ("The speech-to-text download didn't contain whisper-cli.exe. Try again, or unzip " +
-               "whisper-bin-x64.zip from github.com/ggml-org/whisper.cpp/releases into app\whisper\bin yourself.")
+               "$zipName from github.com/ggml-org/whisper.cpp/releases into app\whisper\$sub yourself.")
     }
     & $say 100 'Speech-to-text engine ready.'
     return $cli
 }
 
 function Install-WhisperModel {
-    <#  Downloads one speech model into app\whisper\models. Returns its path,
-        or $null if stopped.  #>
+    <#  Downloads one speech model into app\whisper\models (or, with -Vad,
+        the voice-detection model). Returns its path, or $null if stopped.  #>
     param(
         [Parameter(Mandatory = $true)][string]$AppRoot,
-        [Parameter(Mandatory = $true)][string]$Key,
+        [string]$Key = '',
         [scriptblock]$OnProgress = $null,
-        [scriptblock]$ShouldStop = $null
+        [scriptblock]$ShouldStop = $null,
+        [switch]$Vad
     )
-    $m = $script:WhisperModels[$Key]
     $modelReport = $OnProgress           # see Install-WhisperCli for why
-    $target = Get-WhisperModelPath -AppRoot $AppRoot -Key $Key
+    if ($Vad) {
+        $target = Get-WhisperVadPath $AppRoot
+        $url = $script:WhisperVadUrl
+        $sha = Get-HuggingFaceSha256 $script:WhisperVadApi $script:WhisperVadFile
+        $label = 'voice-detection model'
+        $sizeMB = 1
+    } else {
+        $m = $script:WhisperModels[$Key]
+        $target = Get-WhisperModelPath -AppRoot $AppRoot -Key $Key
+        $url = $script:WhisperModelBase + $m.File
+        $sha = Get-HuggingFaceSha256 $script:WhisperModelApi $m.File
+        $label = ('{0} speech model ({1})' -f $m.Name, $m.Model)
+        $sizeMB = $m.SizeMB
+    }
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
     try {
-        $ok = Save-WebFile -Url ($script:WhisperModelBase + $m.File) -Target $target -ShouldStop $ShouldStop -OnProgress {
+        $ok = Save-WebFile -Url $url -Target $target -ShouldStop $ShouldStop -Sha256 $sha -What $label -OnProgress {
             param($sofar, $length)
-            if ($length -le 0) { $length = [int64]($m.SizeMB * 1MB) }
+            if ($length -le 0) { $length = [int64]($sizeMB * 1MB) }
             if ($modelReport) {
-                & $modelReport (($sofar / $length) * 100.0) ('Downloading the {0} speech model ({1})   {2} of {3}' -f `
-                    $m.Name, $m.Model, (Format-Size $sofar), (Format-Size $length))
+                & $modelReport (($sofar / $length) * 100.0) ('Downloading the {0}   {1} of {2}' -f `
+                    $label, (Format-Size $sofar), (Format-Size $length))
             }
         }
     } catch {
-        throw ("Couldn't download the speech model. Check your internet connection and try again." +
+        throw ("Couldn't download the {0}. Check your internet connection and try again." -f $label +
                "`r`n`r`nDetails: " + $_.Exception.Message)
     }
     if (-not $ok) { return $null }
@@ -262,10 +358,14 @@ function Install-WhisperModel {
 
 function Get-TranscribeEstimate {
     <#  Rough time to transcribe $Seconds of audio, as text.  #>
-    param([double]$Seconds, [string]$Key)
-    $threads = [Math]::Max(1, [Environment]::ProcessorCount)
-    $speed = [Math]::Min(3.0, [Math]::Max(0.5, 8.0 / $threads))
-    $t = $Seconds * $script:WhisperModels[$Key].Factor * $speed
+    param([double]$Seconds, [string]$Key, [switch]$Gpu)
+    if ($Gpu) {
+        $t = $Seconds * $script:WhisperModels[$Key].GpuFactor
+    } else {
+        $threads = [Math]::Max(1, [Environment]::ProcessorCount)
+        $speed = [Math]::Min(3.0, [Math]::Max(0.5, 8.0 / $threads))
+        $t = $Seconds * $script:WhisperModels[$Key].Factor * $speed
+    }
     if ($t -lt 90) { return 'about a minute' }
     if ($t -lt 3600) { return ('about {0}-{1} min' -f [int][Math]::Ceiling($t / 60 * 0.7), [int][Math]::Ceiling($t / 60 * 1.4)) }
     return ('about {0:N1}-{1:N1} hours' -f ($t / 3600 * 0.7), ($t / 3600 * 1.4))
@@ -447,10 +547,12 @@ function Test-HasTranscript {
 # ---------------------------------------------------------------------------
 #  Running a transcription
 #  A job is a little state machine the window's timer moves along with
-#  Step-TranscribeJob, so the window never waits on anything:
-#    convert  -> ffmpeg turns the sound into 30-minute 16 kHz WAV chunks
-#    whisper  -> whisper-cli transcribes one chunk at a time
-#    (write)  -> the three transcript files, then the next input file
+#  Step-TranscribeJob, so the window never waits on anything. For each
+#  30-minute piece of each input file:
+#    convert  -> ffmpeg takes that piece (plus 30 s of overlap) out as a
+#                16 kHz mono WAV
+#    whisper  -> whisper-cli transcribes it
+#  and once a file's last piece is in, its three transcript files are written.
 # ---------------------------------------------------------------------------
 
 function Start-QuietProcess {
@@ -485,16 +587,41 @@ function Stop-ProcessTree {
     try { $Process.WaitForExit(5000) | Out-Null } catch { }
 }
 
+function Get-TranscribeChunks {
+    <#  The pieces a file of $Duration seconds is heard in. Each Keeps its own
+        30 minutes but runs on Overlap seconds further, so a sentence that
+        crosses the seam is heard whole.  #>
+    param([double]$Duration)
+    $chunks = @()
+    $size = [double]$script:WhisperChunkSeconds
+    $n = [Math]::Max(1, [int][Math]::Ceiling($Duration / $size))
+    for ($i = 0; $i -lt $n; $i++) {
+        $start = $i * $size
+        $keep = [Math]::Min($size, $Duration - $start)
+        if ($keep -le 0) { break }
+        $len = [Math]::Min($keep + $script:WhisperOverlapSeconds, $Duration - $start)
+        $chunks += [PSCustomObject]@{ Index = $i; Start = $start; Keep = $keep; Length = $len; File = '' }
+    }
+    return $chunks
+}
+
 function New-TranscribeJob {
+    <#  -GpuCli: whisper-cli for the graphics card ('' for none); -CpuCli is
+        the one that runs anywhere ('' if not downloaded). -VadPath turns on
+        voice detection. Should the card or voice detection fail on this PC,
+        the piece is tried again without it.  #>
     param(
         [Parameter(Mandatory = $true)][string]$FFmpeg,
         [Parameter(Mandatory = $true)][string]$FFProbe,
-        [Parameter(Mandatory = $true)][string]$WhisperCli,
+        [string]$CpuCli = '',
+        [string]$GpuCli = '',
         [Parameter(Mandatory = $true)][string]$ModelPath,
         [Parameter(Mandatory = $true)][string]$ModelName,
+        [string]$VadPath = '',
         [Parameter(Mandatory = $true)][string[]]$Inputs,
         [Parameter(Mandatory = $true)][string]$WorkDir
     )
+    if (-not $CpuCli -and -not $GpuCli) { throw 'The speech-to-text engine is not downloaded.' }
     $items = @()
     $total = 0.0
     foreach ($p in $Inputs) {
@@ -505,17 +632,22 @@ function New-TranscribeJob {
     }
     return [PSCustomObject]@{
         FFmpeg     = $FFmpeg
-        WhisperCli = $WhisperCli
+        CpuCli     = $CpuCli
+        GpuCli     = $GpuCli
+        UseGpu     = [bool]$GpuCli
         ModelPath  = $ModelPath
         ModelName  = $ModelName
+        VadPath    = $VadPath
+        UseVad     = [bool]$VadPath
         Items      = $items
         Index      = -1                 # which input file
-        Stage      = 'next'             # next | convert | whisper | done | failed
+        Stage      = 'next'             # next | convert | whisper | done
         WorkRoot   = $WorkDir
         Temp       = ''
-        Chunks     = @()                # @{ File; Start; Length }
+        Chunks     = @()                # see Get-TranscribeChunks
         ChunkIndex = -1
         Segments   = $null
+        LastEnd    = 0.0                # where the last kept segment ends
         Process    = $null
         OutTask    = $null
         ErrTask    = $null
@@ -526,6 +658,7 @@ function New-TranscribeJob {
         TotalSeconds = $total
         StartedAt  = [DateTime]::UtcNow
         Outputs    = @()                # paths objects, one per finished file
+        Notes      = (New-Object System.Collections.ArrayList)
         Error      = ''
         Status     = 'Starting...'
     }
@@ -551,22 +684,25 @@ function Read-JobLines {
 }
 
 function Start-TranscribeConvert {
+    <#  ffmpeg takes the current piece's sound out as a 16 kHz mono WAV. A
+        seek before the input is quick on any length of file, and exact,
+        because the sound is decoded.  #>
     param($Job)
     $item = $Job.Items[$Job.Index]
-    $Job.Temp = Join-Path $Job.WorkRoot ('whisper_' + [Guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Force -Path $Job.Temp | Out-Null
-    $Job.ProgressFile = Join-Path $Job.Temp 'progress.txt'
-    $argList = @('-hide_banner', '-nostdin', '-y', '-i', $item.Path,
+    $chunk = $Job.Chunks[$Job.ChunkIndex]
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $chunk.File = Join-Path $Job.Temp ('chunk_{0:000}.wav' -f $chunk.Index)
+    $Job.ProgressFile = Join-Path $Job.Temp ('progress_{0:000}.txt' -f $chunk.Index)
+    $argList = @('-hide_banner', '-nostdin', '-y',
+        '-ss', [string]::Format($inv, '{0:F3}', $chunk.Start), '-i', $item.Path,
+        '-t', [string]::Format($inv, '{0:F3}', $chunk.Length),
         '-map', '0:a:0', '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le',
-        '-f', 'segment', '-segment_time', [string]$script:WhisperChunkSeconds,
-        '-segment_list', (Join-Path $Job.Temp 'chunks.csv'), '-segment_list_type', 'csv',
-        '-progress', $Job.ProgressFile, '-loglevel', 'error',
-        (Join-Path $Job.Temp 'chunk_%03d.wav'))
+        '-progress', $Job.ProgressFile, '-loglevel', 'error', $chunk.File)
     $Job.Process = Start-QuietProcess -Exe $Job.FFmpeg -Arguments $argList -WorkDir $Job.Temp
     $Job.OutTask = $Job.Process.StandardOutput.ReadToEndAsync()
     $Job.ErrTask = $Job.Process.StandardError.ReadToEndAsync()
+    $Job.InChunk = 0.0
     $Job.Stage = 'convert'
-    $Job.Status = ('Preparing the sound of {0}...' -f $item.Name)
 }
 
 function Start-TranscribeChunk {
@@ -574,10 +710,13 @@ function Start-TranscribeChunk {
     $chunk = $Job.Chunks[$Job.ChunkIndex]
     $threads = [Math]::Max(1, [Environment]::ProcessorCount)
     $outBase = [System.IO.Path]::ChangeExtension($chunk.File, $null).TrimEnd('.')
+    $cli = $Job.CpuCli
+    if ($Job.UseGpu) { $cli = $Job.GpuCli }
     $argList = @('-m', $Job.ModelPath, '-f', $chunk.File, '-t', [string]$threads,
         '-l', 'en', '-oj', '-of', $outBase, '-pp')
-    $Job.Process = Start-QuietProcess -Exe $Job.WhisperCli -Arguments $argList `
-        -WorkDir (Split-Path -Parent $Job.WhisperCli) -LineByLine
+    if ($Job.UseVad) { $argList += @('--vad', '--vad-model', $Job.VadPath) }
+    $Job.Process = Start-QuietProcess -Exe $cli -Arguments $argList `
+        -WorkDir (Split-Path -Parent $cli) -LineByLine
     $Job.OutTask = $Job.Process.StandardOutput.ReadLineAsync()
     $Job.ErrTask = $Job.Process.StandardError.ReadLineAsync()
     $Job.ErrTail.Clear()
@@ -586,36 +725,53 @@ function Start-TranscribeChunk {
 }
 
 function Read-TranscribeChunkJson {
-    <#  whisper-cli's JSON for one chunk -> segments shifted by the chunk's
-        start time.  #>
+    <#  whisper-cli's JSON for one piece -> segments shifted by the piece's
+        start. A piece keeps what starts inside its own 30 minutes; what
+        starts in its overlap is left to the next piece, which hears it
+        whole. Whatever the previous piece already covered is dropped, unless
+        a segment brings at least a second of new speech.  #>
     param($Job, $Chunk)
     $jsonPath = [System.IO.Path]::ChangeExtension($Chunk.File, '.json')
     if (-not (Test-Path -LiteralPath $jsonPath -PathType Leaf)) {
         throw 'The speech-to-text engine finished without writing its results.'
     }
     $data = Read-JsonFile $jsonPath
+    $limit = $Chunk.Start + $Chunk.Keep
+    $last = ($Job.ChunkIndex -ge $Job.Chunks.Count - 1)
     foreach ($s in @(Get-D $data 'transcription' @())) {
         $off = Get-D $s 'offsets' $null
         $text = ([string](Get-D $s 'text' '')).Trim()
         if (-not $text -or $text -match '^\[(BLANK_AUDIO|blank_audio)\]$') { continue }
-        $a = [double](Get-D $off 'from' 0) / 1000.0
-        $b = [double](Get-D $off 'to' 0) / 1000.0
-        $Job.Segments.Add([PSCustomObject]@{ Start = $Chunk.Start + $a; End = $Chunk.Start + $b; Text = $text })
+        $a = $Chunk.Start + [double](Get-D $off 'from' 0) / 1000.0
+        $b = $Chunk.Start + [double](Get-D $off 'to' 0) / 1000.0
+        if (-not $last -and $a -ge $limit) { continue }
+        if ($a -lt $Job.LastEnd - 0.25) {
+            if ($b -le $Job.LastEnd + 1.0) { continue }
+            $a = $Job.LastEnd
+        }
+        $Job.Segments.Add([PSCustomObject]@{ Start = $a; End = $b; Text = $text })
+        $Job.LastEnd = [Math]::Max($Job.LastEnd, $b)
     }
+    Remove-Item -LiteralPath $jsonPath -Force -ErrorAction SilentlyContinue
 }
 
 function Step-TranscribeJob {
     <#  Moves the job along. Call on every timer tick. Returns
-        @{ Percent; Status; Running }. Throws on failure.  #>
+        @{ Percent; Eta; Status; Running }. Throws on failure.  #>
     param([Parameter(Mandatory = $true)]$Job)
-    $inv = [Globalization.CultureInfo]::InvariantCulture
 
     if ($Job.Stage -eq 'next') {
         $Job.Index = $Job.Index + 1
         if ($Job.Index -ge $Job.Items.Count) {
             $Job.Stage = 'done'
         } else {
+            $item = $Job.Items[$Job.Index]
             $Job.Segments = New-Object System.Collections.Generic.List[object]
+            $Job.LastEnd = 0.0
+            $Job.Temp = Join-Path $Job.WorkRoot ('whisper_' + [Guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Force -Path $Job.Temp | Out-Null
+            $Job.Chunks = @(Get-TranscribeChunks -Duration $item.Duration)
+            $Job.ChunkIndex = 0
             Start-TranscribeConvert $Job
         }
     }
@@ -623,46 +779,23 @@ function Step-TranscribeJob {
     $item = $null
     if ($Job.Index -ge 0 -and $Job.Index -lt $Job.Items.Count) { $item = $Job.Items[$Job.Index] }
     $fileDone = 0.0
+    $pieces = ''
+    if ($item -and $Job.Chunks.Count -gt 1) { $pieces = ('   (part {0} of {1})' -f ($Job.ChunkIndex + 1), $Job.Chunks.Count) }
 
     if ($Job.Stage -eq 'convert') {
-        $t = 0.0
-        try {
-            if (Test-Path -LiteralPath $Job.ProgressFile) {
-                $stream = [System.IO.File]::Open($Job.ProgressFile, 'Open', 'Read', 'ReadWrite')
-                try {
-                    if ($stream.Length -gt 4096) { [void]$stream.Seek(-4096, [System.IO.SeekOrigin]::End) }
-                    $text = (New-Object System.IO.StreamReader($stream)).ReadToEnd()
-                } finally { $stream.Dispose() }
-                $hits = [regex]::Matches($text, 'out_time_ms=(\d+)')
-                if ($hits.Count -gt 0) { $t = [double]$hits[$hits.Count - 1].Groups[1].Value / 1000000.0 }
-            }
-        } catch { }
-        # Preparing the sound counts as the first 5% of each file.
-        $fileDone = 0.05 * [Math]::Min(1.0, $t / [Math]::Max(1.0, $item.Duration)) * $item.Duration
-        $Job.Status = ('Preparing the sound of {0}   {1:N0}%' -f $item.Name, (100.0 * $t / [Math]::Max(1.0, $item.Duration)))
-
+        $chunk = $Job.Chunks[$Job.ChunkIndex]
+        $Job.Status = ('Preparing the sound of {0}{1}' -f $item.Name, $pieces)
+        $fileDone = $chunk.Start
         if ($Job.Process.HasExited) {
             $Job.Process.WaitForExit()
             $exit = $Job.Process.ExitCode
             $err = ''
             try { if ($Job.ErrTask.Wait(3000)) { $err = ([string]$Job.ErrTask.Result).Trim() } } catch { }
             $Job.Process.Dispose(); $Job.Process = $null
-            if ($exit -ne 0) { throw ("Couldn't read the sound from this file.`r`n`r`n" + $err) }
-            $chunks = @()
-            $list = Join-Path $Job.Temp 'chunks.csv'
-            if (Test-Path -LiteralPath $list) {
-                foreach ($row in [System.IO.File]::ReadAllLines($list)) {
-                    $f = $row.Split(',')
-                    if ($f.Count -lt 3) { continue }
-                    $chunks += [PSCustomObject]@{
-                        File = (Join-Path $Job.Temp $f[0].Trim())
-                        Start = [double]::Parse($f[1], $inv)
-                        Length = [double]::Parse($f[2], $inv) - [double]::Parse($f[1], $inv) }
-                }
+            Remove-Item -LiteralPath $Job.ProgressFile -Force -ErrorAction SilentlyContinue
+            if ($exit -ne 0 -or -not (Test-Path -LiteralPath $chunk.File -PathType Leaf)) {
+                throw ("Couldn't read the sound from this file.`r`n`r`n" + $err)
             }
-            if ($chunks.Count -eq 0) { throw 'No sound came out of this file to transcribe.' }
-            $Job.Chunks = $chunks
-            $Job.ChunkIndex = 0
             Start-TranscribeChunk $Job
         }
     }
@@ -687,10 +820,12 @@ function Step-TranscribeJob {
                 if ($sec -gt $Job.InChunk) { $Job.InChunk = $sec }
             }
         }
-        $Job.InChunk = [Math]::Min($Job.InChunk, $chunk.Length)
+        $Job.InChunk = [Math]::Min($Job.InChunk, $chunk.Keep)
         $doneInFile = $chunk.Start + $Job.InChunk
-        $fileDone = (0.05 + 0.95 * [Math]::Min(1.0, $doneInFile / [Math]::Max(1.0, $item.Duration))) * $item.Duration
-        $Job.Status = ('Transcribing {0}   {1} of {2}' -f $item.Name, (Format-HMS $doneInFile), (Format-HMS $item.Duration))
+        $fileDone = $doneInFile
+        $how = ''
+        if ($Job.UseGpu) { $how = ' on the graphics card' }
+        $Job.Status = ('Transcribing {0}{1}   {2} of {3}' -f $item.Name, $how, (Format-HMS $doneInFile), (Format-HMS $item.Duration))
 
         $exited = $true
         try { $exited = $Job.Process.HasExited } catch { }
@@ -699,24 +834,38 @@ function Step-TranscribeJob {
             $exit = $Job.Process.ExitCode
             $Job.Process.Dispose(); $Job.Process = $null
             if ($exit -ne 0) {
-                $why = @($Job.ErrTail | Where-Object { $_ -match '(?i)error|fail|unable|cannot' } | Select-Object -Last 3)
+                $why = @($Job.ErrTail | Where-Object { $_ -match '(?i)error|fail|unable|cannot|unknown' } | Select-Object -Last 3)
                 if ($why.Count -eq 0) { $why = @($Job.ErrTail | Select-Object -Last 3) }
-                throw ("The speech-to-text engine stopped with an error.`r`n`r`n" + ($why -join "`r`n"))
-            }
-            Read-TranscribeChunkJson $Job $chunk
-            Remove-Item -LiteralPath $chunk.File -Force -ErrorAction SilentlyContinue
-            $Job.ChunkIndex = $Job.ChunkIndex + 1
-            if ($Job.ChunkIndex -lt $Job.Chunks.Count) {
-                Start-TranscribeChunk $Job
+                # Try this piece again without whatever may not work on this
+                # PC: the graphics card first, then voice detection.
+                if ($Job.UseGpu -and $Job.CpuCli) {
+                    $Job.UseGpu = $false
+                    [void]$Job.Notes.Add('The graphics card version stopped with an error, so the rest ran on the processor. ' + ($why -join ' '))
+                    Start-TranscribeChunk $Job
+                } elseif ($Job.UseVad) {
+                    $Job.UseVad = $false
+                    [void]$Job.Notes.Add('Voice detection stopped with an error, so the rest ran without it. ' + ($why -join ' '))
+                    Start-TranscribeChunk $Job
+                } else {
+                    throw ("The speech-to-text engine stopped with an error.`r`n`r`n" + ($why -join "`r`n"))
+                }
             } else {
-                $Job.Status = 'Writing the transcript...'
-                $Job.Outputs += (Write-TranscriptFiles -Segments $Job.Segments -MediaPath $item.Path `
-                    -Source ('whisper ' + $Job.ModelName))
-                Remove-Item -LiteralPath $Job.Temp -Recurse -Force -ErrorAction SilentlyContinue
-                $Job.Temp = ''
-                $Job.DoneSeconds = $Job.DoneSeconds + $item.Duration
-                $fileDone = 0.0
-                $Job.Stage = 'next'
+                Read-TranscribeChunkJson $Job $chunk
+                Remove-Item -LiteralPath $chunk.File -Force -ErrorAction SilentlyContinue
+                $Job.ChunkIndex = $Job.ChunkIndex + 1
+                if ($Job.ChunkIndex -lt $Job.Chunks.Count) {
+                    Start-TranscribeConvert $Job
+                } else {
+                    $Job.Status = 'Writing the transcript...'
+                    $src = 'whisper ' + $Job.ModelName
+                    if ($Job.UseVad) { $src += ', voice detection' }
+                    $Job.Outputs += (Write-TranscriptFiles -Segments $Job.Segments -MediaPath $item.Path -Source $src)
+                    Remove-Item -LiteralPath $Job.Temp -Recurse -Force -ErrorAction SilentlyContinue
+                    $Job.Temp = ''
+                    $Job.DoneSeconds = $Job.DoneSeconds + $item.Duration
+                    $fileDone = 0.0
+                    $Job.Stage = 'next'
+                }
             }
         }
     }

@@ -172,6 +172,7 @@ $script:SharedStamp   = 0               # bumped each time it changes
 $script:SyncSplit     = 0               # the stamp each tab last picked up
 $script:SyncTr        = 0
 $script:SyncMo        = 0
+$script:SyncVt        = 0
 $script:Closing       = $false
 $script:TrFiles       = @()             # Transcribe: chosen file(s)
 $script:TrInfo        = $null
@@ -196,6 +197,7 @@ $script:MoWeightsUsed = @{}
 $script:MoSignalsUsed = @()
 $script:MoTrSource    = ''
 $script:MoStartedAt   = [DateTime]::UtcNow
+$script:MoLastFiles   = @()             # the video files the last cut made
 # The Explorer-style folder picker. Windows PowerShell 5.1's built-in folder
 # dialog is the old tree view, so this asks Windows for the same window that
 # opens files, set to choose folders. Compiled on first use only.
@@ -458,7 +460,7 @@ $header.Controls.Add($appTitle)
 
 # The app's own tab buttons (the tab control below has no tab strip).
 $navButtons = @()
-$navNames = @('Download', 'Split', 'Transcribe', 'Best moments')
+$navNames = @('Download', 'Split', 'Transcribe', 'Best moments', 'Vertical')
 for ($i = 0; $i -lt $navNames.Count; $i++) {
     $nb = New-Object $script:BtnType
     $nb.Text = $navNames[$i]
@@ -523,6 +525,7 @@ $pgDl    = New-MainPage '1  Download'
 $pgSplit = New-MainPage '2  Split'
 $pgTr    = New-MainPage '3  Transcribe'
 $pgMo    = New-MainPage '4  Best moments'
+$pgVt    = New-MainPage '5  Vertical'
 
 # ===========================================================================
 #  Tab 1: Download from YouTube
@@ -974,6 +977,19 @@ foreach ($k in $script:WhisperModels.Keys) {
     $trRadios[$k] = $r
 }
 $trRadios['balanced'].Checked = $true
+
+# Faster and cleaner: the graphics card, and voice detection.
+$trGpu = New-Object System.Windows.Forms.CheckBox
+$trGpu.Font = New-Font 9.5
+$trGpu.AutoEllipsis = $true
+$trGpu.Checked = $true            # turned off by itself where there is no NVIDIA card
+$pgTr.Controls.Add($trGpu)
+$trVad = New-Object System.Windows.Forms.CheckBox
+$trVad.Text = 'Skip silence and music (voice detection)  -  stops it making up lines where nobody talks'
+$trVad.Font = New-Font 9.5
+$trVad.AutoEllipsis = $true
+$trVad.Checked = $true
+$pgTr.Controls.Add($trVad)
 $trNote = New-Label '' 0 0 100 34 (New-Font 8.5) $Muted 'TopLeft'
 $pgTr.Controls.Add($trNote)
 
@@ -1024,6 +1040,9 @@ function Set-TranscribeLayout {
     foreach ($r in $trRadios.Values) {
         $r.SetBounds($pad + [int](4 * $s), $y, $inner - [int](4 * $s), [int](24 * $s)); $y += [int](26 * $s)
     }
+    $y += [int](4 * $s)
+    $trGpu.SetBounds($pad + [int](4 * $s), $y, $inner - [int](4 * $s), [int](24 * $s)); $y += [int](26 * $s)
+    $trVad.SetBounds($pad + [int](4 * $s), $y, $inner - [int](4 * $s), [int](24 * $s)); $y += [int](26 * $s)
     $trNote.SetBounds($pad + [int](4 * $s), $y + [int](2 * $s), $inner - [int](4 * $s), [int](34 * $s)); $y += [int](42 * $s)
     $trCapNote.SetBounds($pad, $y, $inner, [int](20 * $s)); $y += [int](22 * $s)
     $trCapBtn.SetBounds($pad, $y, [int](300 * $s), [int](30 * $s)); $y += [int](44 * $s)
@@ -1179,6 +1198,13 @@ $pgMo.Controls.Add($moStop)
 $moOpen = New-SmallButton 'Open folder' 0 0 112 28
 $moOpen.Visible = $false
 $pgMo.Controls.Add($moOpen)
+$moToVt = New-SmallButton 'Make vertical...' 0 0 130 28
+$moToVt.ForeColor = $Accent
+$moToVt.Visible = $false
+$pgMo.Controls.Add($moToVt)
+$tips.SetToolTip($moToVt, 'Send the moments just cut to the Vertical tab, for Shorts and TikTok')
+# It belongs with "Open folder": both show once moments have been cut.
+$moOpen.Add_VisibleChanged({ $moToVt.Visible = $moOpen.Visible -and @($script:MoLastFiles).Count -gt 0 })
 
 function Set-MomentsLayout {
     $s = Get-Scale
@@ -1240,9 +1266,10 @@ function Set-MomentsLayout {
 
     # From the bottom up.
     $ys = $H - [int](8 * $s) - [int](28 * $s)
-    $moStatus.SetBounds($pad, $ys + [int](2 * $s), $inner - 2 * $btnW - [int](16 * $s), [int](24 * $s))
+    $moStatus.SetBounds($pad, $ys + [int](2 * $s), $inner - 2 * $btnW - [int](146 * $s), [int](24 * $s))
     $moStop.SetBounds($pad + $inner - $btnW, $ys, $btnW, [int](28 * $s))
     $moOpen.SetBounds($pad + $inner - 2 * $btnW - [int](8 * $s), $ys, $btnW, [int](28 * $s))
+    $moToVt.SetBounds($pad + $inner - 2 * $btnW - [int](138 * $s), $ys, [int](124 * $s), [int](28 * $s))
     $ybar = $ys - [int](6 * $s) - [int](16 * $s)
     $moBar.SetBounds($pad, $ybar, $inner, [int](16 * $s))
     $ycut = $ybar - [int](8 * $s) - [int](42 * $s)
@@ -1267,6 +1294,140 @@ function Set-MomentsLayout {
     $moList.Columns[5].Width = [Math]::Max([int](150 * $s), $moList.ClientSize.Width - $used - 4)
 }
 $pgMo.Add_Resize({ Set-MomentsLayout })
+
+# ===========================================================================
+#  Tab 5: Vertical 9:16 copies
+# ===========================================================================
+
+$vtStep1 = New-Heading 'STEP 1     VIDEOS TO TURN VERTICAL' $pgVt
+$vtDrop = New-DropPanel $pgVt 'Drag videos here, or click to browse' `
+    'One or many  -  the clips from Best moments are a good fit'
+
+$vtStep2 = New-Heading 'STEP 2     HOW TO FIT A WIDE PICTURE INTO 9:16' $pgVt
+$vtStyles = [ordered]@{
+    crop = 'Crop to fill the screen  -  cuts the sides off; choose which part stays'
+    blur = 'The whole picture, on a blurred copy of itself'
+    bars = 'The whole picture, with black bars above and below'
+}
+$vtRadios = [ordered]@{}
+foreach ($k in $vtStyles.Keys) {
+    $r = New-Object System.Windows.Forms.RadioButton
+    $r.Text = $vtStyles[$k]
+    $r.Font = New-Font 9.5
+    $r.Tag = $k
+    $r.AutoEllipsis = $true
+    $pgVt.Controls.Add($r)
+    $vtRadios[$k] = $r
+}
+$vtRadios['crop'].Checked = $true
+
+$vtPosLbl = New-Label 'KEEP' 0 0 60 22 (New-Font 8 'Bold') $Muted 'MiddleLeft'
+$pgVt.Controls.Add($vtPosLbl)
+$vtPos = New-Object System.Windows.Forms.ComboBox
+$vtPos.DropDownStyle = 'DropDownList'
+$vtPos.Font = New-Font 9
+foreach ($t in @('The left edge', 'Left of centre', 'The centre', 'Right of centre', 'The right edge')) { [void]$vtPos.Items.Add($t) }
+$vtPos.SelectedIndex = 2
+$pgVt.Controls.Add($vtPos)
+
+$vtStep3 = New-Heading 'STEP 3     WHICH PART, AND HOW GOOD' $pgVt
+$vtRange = New-Object System.Windows.Forms.CheckBox
+$vtRange.Text = 'Only part of it, from'
+$vtRange.Font = New-Font 9.5
+$pgVt.Controls.Add($vtRange)
+$vtStart = New-EntryBox
+$vtEnd = New-EntryBox
+$vtStart.Font = New-Font 10
+$vtEnd.Font = New-Font 10
+$pgVt.Controls.Add($vtStart)
+$pgVt.Controls.Add($vtEnd)
+$vtToLbl = New-Label 'to' 0 0 30 22 (New-Font 9.5) $Ink 'MiddleCenter'
+$pgVt.Controls.Add($vtToLbl)
+$vtQualLbl = New-Label 'QUALITY' 0 0 70 22 (New-Font 8 'Bold') $Muted 'MiddleRight'
+$pgVt.Controls.Add($vtQualLbl)
+$vtQual = New-Object System.Windows.Forms.ComboBox
+$vtQual.DropDownStyle = 'DropDownList'
+$vtQual.Font = New-Font 9
+[void]$vtQual.Items.Add('Standard  -  quick')
+[void]$vtQual.Items.Add('High  -  slower, a little sharper')
+$vtQual.SelectedIndex = 0
+$pgVt.Controls.Add($vtQual)
+
+$vtOutLbl = New-Heading 'SAVE TO' $pgVt
+$vtOut = New-PathBox $pgVt 'Next to each video'
+$vtOut.ForeColor = $Muted
+$vtOutBtn = New-SmallButton 'Change...' 0 0 112 30
+$pgVt.Controls.Add($vtOutBtn)
+$vtOutReset = New-SmallButton 'Next to videos' 0 0 112 30
+$pgVt.Controls.Add($vtOutReset)
+
+$vtGo = New-BigButton 'Make Vertical' $pgVt
+$vtGo.Enabled = $false
+$vtBar = New-Bar $pgVt
+$vtStatus = New-Label '' 0 0 100 40 (New-Font 9) $Muted 'TopLeft'
+$pgVt.Controls.Add($vtStatus)
+$vtStop = New-SmallButton 'Cancel' 0 0 112 28
+$vtStop.Visible = $false
+$pgVt.Controls.Add($vtStop)
+$vtDoneHead = New-Label '' 0 0 100 22 (New-Font 10 'Bold') $Good
+$vtDoneHead.Visible = $false
+$pgVt.Controls.Add($vtDoneHead)
+$vtResult = New-ResultBox $pgVt
+$vtOpen = New-SmallButton 'Open folder' 0 0 112 30
+$vtOpen.Visible = $false
+$pgVt.Controls.Add($vtOpen)
+$vtPlay = New-SmallButton 'Play' 0 0 112 30
+$vtPlay.Font = New-Font 9 'Regular' 'Segoe UI Semibold'
+$vtPlay.ForeColor = $Accent
+$vtPlay.Visible = $false
+$pgVt.Controls.Add($vtPlay)
+
+function Set-VerticalLayout {
+    $s = Get-Scale
+    $W = $pgVt.ClientSize.Width
+    $H = $pgVt.ClientSize.Height
+    $box = Get-Box $W
+    $pad = $box[0]
+    $inner = $box[1]
+    $btnW = [int](112 * $s)
+    $y = [int](12 * $s)
+    $vtStep1.SetBounds($pad, $y, $inner, [int](18 * $s)); $y += [int](20 * $s)
+    Set-DropBounds $vtDrop $pad $y $inner ([int](80 * $s)); $y += [int](94 * $s)
+    $vtStep2.SetBounds($pad, $y, $inner, [int](18 * $s)); $y += [int](22 * $s)
+    foreach ($r in $vtRadios.Values) {
+        $r.SetBounds($pad + [int](4 * $s), $y, $inner - [int](4 * $s), [int](24 * $s)); $y += [int](26 * $s)
+    }
+    $vtPosLbl.SetBounds($pad + [int](24 * $s), $y + [int](2 * $s), [int](44 * $s), [int](22 * $s))
+    $vtPos.SetBounds($pad + [int](70 * $s), $y + [int](2 * $s), [int](170 * $s), $vtPos.PreferredHeight); $y += [int](40 * $s)
+
+    $vtStep3.SetBounds($pad, $y, $inner, [int](18 * $s)); $y += [int](22 * $s)
+    $vtRange.SetBounds($pad + [int](4 * $s), $y + [int](2 * $s), [int](170 * $s), [int](24 * $s))
+    $tw = [int](96 * $s)
+    $x = $pad + [int](178 * $s)
+    $vtStart.SetBounds($x, $y, $tw, $vtStart.PreferredHeight)
+    $vtToLbl.SetBounds($x + $tw, $y + [int](2 * $s), [int](30 * $s), [int](22 * $s))
+    $vtEnd.SetBounds($x + $tw + [int](30 * $s), $y, $tw, $vtEnd.PreferredHeight)
+    $qW = [int](230 * $s)
+    $vtQual.SetBounds($pad + $inner - $qW, $y + [int](2 * $s), $qW, $vtQual.PreferredHeight)
+    $vtQualLbl.SetBounds($pad + $inner - $qW - [int](76 * $s), $y + [int](2 * $s), [int](70 * $s), [int](22 * $s))
+    $y += [int](42 * $s)
+
+    $vtOutLbl.SetBounds($pad, $y, $inner, [int](18 * $s)); $y += [int](20 * $s)
+    $vtOut.SetBounds($pad, $y + [int](2 * $s), $inner - 2 * $btnW - [int](16 * $s), $vtOut.PreferredHeight)
+    $vtOutBtn.SetBounds($pad + $inner - 2 * $btnW - [int](8 * $s), $y, $btnW, [int](30 * $s))
+    $vtOutReset.SetBounds($pad + $inner - $btnW, $y, $btnW, [int](30 * $s)); $y += [int](44 * $s)
+
+    $vtGo.SetBounds($pad, $y, $inner, [int](44 * $s)); $y += [int](54 * $s)
+    $vtBar.SetBounds($pad, $y, $inner, [int](16 * $s)); $y += [int](22 * $s)
+    $vtStatus.SetBounds($pad, $y, $inner - $btnW - [int](8 * $s), [int](40 * $s))
+    $vtStop.SetBounds($pad + $inner - $btnW, $y, $btnW, [int](28 * $s)); $y += [int](46 * $s)
+    $vtDoneHead.SetBounds($pad, $y, $inner, [int](22 * $s)); $y += [int](24 * $s)
+    $yb = $H - [int](10 * $s) - [int](30 * $s)
+    $vtResult.SetBounds($pad, $y, $inner, [Math]::Max([int](60 * $s), $yb - [int](8 * $s) - $y))
+    $vtOpen.SetBounds($pad + $inner - $btnW, $yb, $btnW, [int](30 * $s))
+    $vtPlay.SetBounds($pad + $inner - 2 * $btnW - [int](8 * $s), $yb, $btnW, [int](30 * $s))
+}
+$pgVt.Add_Resize({ Set-VerticalLayout })
 
 # --- first-run setup overlay ----------------------------------------------
 $setup = New-Object System.Windows.Forms.Panel
@@ -1615,6 +1776,12 @@ function Sync-TabVideo {
         if ($script:MoPhase -ne 'idle') { return }
         $script:SyncMo = $script:SharedStamp
         if (-not $script:MoInfo -or $script:MoInfo.Path -ne $v) { Set-MoSource $v }
+    } elseif ($page -eq $pgVt) {
+        if ($script:SyncVt -eq $script:SharedStamp) { return }
+        if ($script:VtJob) { return }
+        $script:SyncVt = $script:SharedStamp
+        # Only fills an empty tab: a list of clips chosen here is kept.
+        if (@($script:VtFiles).Count -eq 0) { Set-VtSource @($v) }
     }
 }
 
@@ -1642,6 +1809,20 @@ function Open-InExplorer {
         Start-Process -FilePath 'explorer.exe' -ArgumentList ('/select,"{0}"' -f $Path)
     } elseif (Test-Path -LiteralPath $Path -PathType Container) {
         Start-Process -FilePath 'explorer.exe' -ArgumentList ('"{0}"' -f $Path.TrimEnd('\'))
+    }
+}
+
+function Open-WithDefaultApp {
+    <#  Opens a file in whatever Windows uses for it. Not Start-Process: it
+        reads [ ] in a path as wildcards, and every YouTube download's name
+        ends in [videoid].  #>
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Path
+    $psi.UseShellExecute = $true
+    try { $p = [System.Diagnostics.Process]::Start($psi); if ($p) { $p.Dispose() } } catch {
+        Show-Problem ("Windows couldn't open that file.`r`n`r`n" + $_.Exception.Message)
     }
 }
 
@@ -1760,7 +1941,7 @@ function Complete-Download {
     Show-DlNext $true
     Set-SharedVideo $video
     if ($dlAutoTr.Checked -or $dlAutoMo.Checked) {
-        Start-Pipeline -Files @($video) -DoTr $dlAutoTr.Checked -DoMo $dlAutoMo.Checked
+        Start-Pipeline -Files @($video) -DoTr $dlAutoTr.Checked -DoMo $dlAutoMo.Checked -Unattended
     }
 }
 
@@ -1784,7 +1965,8 @@ $dlTimer.Add_Tick({
                 $script:Dl.Job = $null
                 Stop-DlWithProblem ("YouTube didn't hand over the video.`r`n`r`n" + $why +
                     "`r`n`r`nCheck the link works in a browser. If it does, YouTube may have changed " +
-                    "something - deleting app\yt-dlp\yt-dlp.exe makes the app fetch the newest version.")
+                    "something that even the newest yt-dlp can't handle yet - try again in a day or two.")
+                $script:YtDlpCheckedAt = [DateTime]::MinValue     # check again next time
                 return
             }
             if ($dlExtras.Checked) {
@@ -1825,6 +2007,18 @@ $dlGo.Add_Click({
         $dlStatus.Text = 'Choose a folder to save the video in.'
         return
     }
+    # "Then transcribe it" runs with nobody watching, so anything it needs to
+    # download is asked about now, while someone is here to say yes.
+    if ($dlAutoTr.Checked -and -not $script:Pipe -and -not (Test-WhisperReady (Get-TrKey))) {
+        $main.SelectedTab = $pgTr           # its progress bar shows the download
+        if (-not (Initialize-Whisper (Get-TrKey))) {
+            $main.SelectedTab = $pgDl
+            $dlStatus.ForeColor = $Bad
+            $dlStatus.Text = 'Not started - "Then transcribe it" needs the speech-to-text download first.'
+            return
+        }
+        $main.SelectedTab = $pgDl
+    }
     $dlStatus.ForeColor = $Muted
     Show-DlNext $false
     Set-DlBusy $true
@@ -1846,6 +2040,16 @@ $dlGo.Add_Click({
         }
         $dlBar.Value = 0
     }
+    $updated = ''
+    if ($yt) {
+        # YouTube changes often, and an old yt-dlp is the usual reason a
+        # download fails - so get the newest one first.
+        $dlStatus.Text = 'Checking for a newer yt-dlp...'
+        $dlBar.Style = 'Marquee'
+        $updated = Update-YtDlp -YtDlp $yt -OnWait { [System.Windows.Forms.Application]::DoEvents() }
+        $dlBar.Style = 'Continuous'
+        if (-not $script:Dl.Busy) { return }          # cancelled meanwhile
+    }
 
     try {
         $script:Dl.Job = Start-YtDlp -YtDlp $yt -FFmpeg $script:Tools.FFmpeg -Url $url -OutDir $outDir -Phase 'video'
@@ -1856,6 +2060,7 @@ $dlGo.Add_Click({
     $script:YtDir = $outDir
     Save-LastFolder $outDir
     $dlStatus.Text = 'Contacting YouTube...'
+    if ($updated) { $dlStatus.Text = $updated + '  Contacting YouTube...' }
     $dlTimer.Start()
 })
 
@@ -2083,7 +2288,9 @@ function Import-Clipboard {
         return
     }
 
-    $rows = @(ConvertFrom-PastedRows $text)
+    $dur = 0.0
+    if ($script:Info) { $dur = $script:Info.Duration }
+    $rows = @(ConvertFrom-PastedRows -Text $text -Duration $dur)
     if ($rows.Count -eq 0) {
         Show-Problem ("No times could be picked out of that." + [Environment]::NewLine + [Environment]::NewLine +
             "Each line needs a start and an end, like:" + [Environment]::NewLine +
@@ -2303,6 +2510,25 @@ $go.Add_Click({
         if ($plan.Errors.Count -gt 0) {
             Show-Problem (($plan.Errors | Select-Object -First 8) -join [Environment]::NewLine) 'Check these rows'
             return
+        }
+
+        # Clips from an earlier run with the same numbers are already in the
+        # folder: replace them, or keep them and number this run after them.
+        $clash = @(Get-ClipConflicts -Plan $plan -OutDir $script:OutDir)
+        if ($clash.Count -gt 0) {
+            $plural = $(if ($clash.Count -eq 1) { '' } else { 's' })
+            $verb = $(if ($clash.Count -eq 1) { 'has' } else { 'have' })
+            $msg = ("{0} file{1} from an earlier run already {2} the names this run would use, e.g.`r`n  {3}`r`n`r`n" +
+                 "Yes  -  replace them`r`nNo  -  keep them, and number the new clips after them`r`nCancel  -  stop") -f `
+                    $clash.Count, $plural, $verb, $clash[0]
+            $answer = [System.Windows.Forms.MessageBox]::Show($form, $msg,
+                'Clips already there', [System.Windows.Forms.MessageBoxButtons]::YesNoCancel,
+                [System.Windows.Forms.MessageBoxIcon]::Question)
+            if ($answer -eq [System.Windows.Forms.DialogResult]::Cancel) { return }
+            if ($answer -eq [System.Windows.Forms.DialogResult]::No) {
+                $next = Get-NextClipNumber -OutDir $script:OutDir -Info $script:Info
+                $plan = New-ClipPlan -Rows (Get-GridRows) -Info $script:Info -Output $script:Output -StartNumber $next
+            }
         }
 
         $seconds = 0.0
@@ -2616,25 +2842,48 @@ function Get-TrKey {
     return 'balanced'
 }
 
+function Get-TrUseGpu {
+    <#  Whether to transcribe on the graphics card: ticked, and there is an
+        NVIDIA card to do it.  #>
+    return ($trGpu.Checked -and (Test-NvidiaGpu))
+}
+
 function Update-TrChoices {
     <#  Model sizes, whether each is already downloaded, and a rough time for
         the chosen file(s).  #>
+    $gpu = Get-TrUseGpu
     foreach ($k in $trRadios.Keys) {
         $m = $script:WhisperModels[$k]
         $size = ('{0} MB download' -f $m.SizeMB)
         if ($m.SizeMB -ge 1000) { $size = ('{0:N1} GB download' -f ($m.SizeMB / 1000.0)) }
         if (Test-WhisperModel -AppRoot $AppRoot -Key $k) { $size = 'downloaded' }
         $est = ''
-        if ($script:TrTotal -gt 0) { $est = '   -   ' + (Get-TranscribeEstimate -Seconds $script:TrTotal -Key $k) }
+        if ($script:TrTotal -gt 0) { $est = '   -   ' + (Get-TranscribeEstimate -Seconds $script:TrTotal -Key $k -Gpu:$gpu) }
         $default = ''
         if ($k -eq 'balanced') { $default = ' (recommended)' }
+        if ($k -eq 'best') { $default = ' (most accurate)' }
         $trRadios[$k].Text = ('{0}{1}   -   {2}, {3}{4}' -f $m.Name, $default, $m.Model, $size, $est)
     }
-    $threads = [Environment]::ProcessorCount
-    $engine = 'The speech-to-text engine (whisper.cpp, about 8 MB) is downloaded the first time.'
+
+    if (Test-NvidiaGpu) {
+        $trGpu.Enabled = -not $script:TrBusy
+        $gpuSize = ' - a one-time {0} MB download' -f $script:WhisperGpuSizeMB
+        if (Find-WhisperCli -AppRoot $AppRoot -Gpu) { $gpuSize = '' }
+        $trGpu.Text = ('Use the NVIDIA graphics card  -  many times faster{0}' -f $gpuSize)
+    } else {
+        $trGpu.Checked = $false
+        $trGpu.Enabled = $false
+        $trGpu.Text = 'Use the graphics card  -  needs an NVIDIA card, and none was found on this PC'
+    }
+
+    $engine = 'The speech-to-text engine (whisper.cpp, about 9 MB) is downloaded the first time.'
     if (Find-WhisperCli -AppRoot $AppRoot) { $engine = 'The speech-to-text engine (whisper.cpp) is ready.' }
-    $trNote.Text = ('Runs on this PC using all {0} processor threads - free, nothing is uploaded. Times are rough. {1}' -f `
-        $threads, $engine)
+    if ($gpu) {
+        $trNote.Text = ('Runs on this PC on the graphics card - free, nothing is uploaded. Times are rough. {0}' -f $engine)
+    } else {
+        $trNote.Text = ('Runs on this PC using all {0} processor threads - free, nothing is uploaded. Times are rough. {1}' -f `
+            [Environment]::ProcessorCount, $engine)
+    }
 }
 
 function Set-TrSource {
@@ -2717,6 +2966,8 @@ function Set-TrBusy {
     $trBar.Visible = $Busy
     $trCapBtn.Enabled = -not $Busy
     foreach ($r in $trRadios.Values) { $r.Enabled = -not $Busy }
+    $trGpu.Enabled = (-not $Busy) -and (Test-NvidiaGpu)
+    $trVad.Enabled = -not $Busy
     if ($Busy) { $trDrop.Panel.Cursor = [System.Windows.Forms.Cursors]::Default }
     else { $trDrop.Panel.Cursor = [System.Windows.Forms.Cursors]::Hand }
 }
@@ -2754,24 +3005,39 @@ function Stop-TrWithProblem {
     Request-PipeStep 'tr-failed'
 }
 
-function Initialize-Whisper {
-    <#  Makes sure whisper.cpp and the chosen model are downloaded, asking
-        first. Returns whisper-cli's path, or $null if not ready.  #>
+function Test-WhisperReady {
+    <#  Everything the current Transcribe settings need is downloaded.  #>
     param([string]$Key)
+    if (-not (Find-WhisperCli -AppRoot $AppRoot)) { return $false }
+    if (-not (Test-WhisperModel -AppRoot $AppRoot -Key $Key)) { return $false }
+    if ((Get-TrUseGpu) -and -not (Find-WhisperCli -AppRoot $AppRoot -Gpu)) { return $false }
+    if ($trVad.Checked -and -not (Test-WhisperVad -AppRoot $AppRoot)) { return $false }
+    return $true
+}
+
+function Initialize-Whisper {
+    <#  Makes sure whisper.cpp, the chosen model and the extras that are
+        ticked (graphics-card build, voice detection) are downloaded, asking
+        first. Returns $true when ready.  #>
+    param([string]$Key)
+    if (Test-WhisperReady $Key) { return $true }
     $model = $script:WhisperModels[$Key]
     $cli = Find-WhisperCli -AppRoot $AppRoot
     $haveModel = Test-WhisperModel -AppRoot $AppRoot -Key $Key
-    if ($cli -and $haveModel) { return $cli }
+    $needGpu = (Get-TrUseGpu) -and -not (Find-WhisperCli -AppRoot $AppRoot -Gpu)
+    $needVad = $trVad.Checked -and -not (Test-WhisperVad -AppRoot $AppRoot)
 
     $what = @()
-    if (-not $cli) { $what += '  - the speech-to-text engine, whisper.cpp (about 8 MB)' }
+    if (-not $cli) { $what += '  - the speech-to-text engine, whisper.cpp (about 9 MB)' }
+    if ($needGpu) { $what += ('  - its NVIDIA graphics-card version (about {0} MB)' -f $script:WhisperGpuSizeMB) }
     if (-not $haveModel) { $what += ('  - the {0} speech model, {1} ({2} MB)' -f $model.Name, $model.Model, $model.SizeMB) }
+    if ($needVad) { $what += '  - the voice-detection model (under 1 MB)' }
     $answer = [System.Windows.Forms.MessageBox]::Show($form,
         ("Transcribing needs a one-time download into the app's own folder:`r`n`r`n" + ($what -join "`r`n") +
-         "`r`n`r`nBoth are free and run on this PC. Download now?"),
+         "`r`n`r`nAll free, and all run on this PC. Download now?"),
         'Transcribe', [System.Windows.Forms.MessageBoxButtons]::YesNo,
         [System.Windows.Forms.MessageBoxIcon]::Question)
-    if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return $null }
+    if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return $false }
 
     $script:TrStopAsked = $false
     Set-TrBusy $true
@@ -2784,14 +3050,21 @@ function Initialize-Whisper {
         [System.Windows.Forms.Application]::DoEvents()
     }
     $stopAsked = { return [bool]$script:TrStopAsked }
+    $cancelled = {
+        Set-TrBusy $false; Update-TrChoices; $trStatus.Text = 'Cancelled.'
+    }
     try {
         if (-not $cli) {
-            $cli = Install-WhisperCli -AppRoot $AppRoot -OnProgress $progress -ShouldStop $stopAsked
-            if (-not $cli) { Set-TrBusy $false; $trStatus.Text = 'Cancelled.'; return $null }
+            if (-not (Install-WhisperCli -AppRoot $AppRoot -OnProgress $progress -ShouldStop $stopAsked)) { & $cancelled; return $false }
+        }
+        if ($needGpu) {
+            if (-not (Install-WhisperCli -AppRoot $AppRoot -Gpu -OnProgress $progress -ShouldStop $stopAsked)) { & $cancelled; return $false }
         }
         if (-not $haveModel) {
-            $got = Install-WhisperModel -AppRoot $AppRoot -Key $Key -OnProgress $progress -ShouldStop $stopAsked
-            if (-not $got) { Set-TrBusy $false; $trStatus.Text = 'Cancelled.'; Update-TrChoices; return $null }
+            if (-not (Install-WhisperModel -AppRoot $AppRoot -Key $Key -OnProgress $progress -ShouldStop $stopAsked)) { & $cancelled; return $false }
+        }
+        if ($needVad) {
+            if (-not (Install-WhisperModel -AppRoot $AppRoot -Vad -OnProgress $progress -ShouldStop $stopAsked)) { & $cancelled; return $false }
         }
     } catch {
         Set-TrBusy $false
@@ -2799,24 +3072,29 @@ function Initialize-Whisper {
         $trStatus.ForeColor = $Bad
         $trStatus.Text = 'The download did not finish.'
         Show-Problem $_.Exception.Message 'Transcribe'
-        return $null
+        return $false
     }
     Set-TrBusy $false
     Update-TrChoices
-    if ($script:TrStopAsked) { $trStatus.Text = 'Cancelled.'; return $null }
+    if ($script:TrStopAsked) { $trStatus.Text = 'Cancelled.'; return $false }
     $trStatus.Text = ''
-    return $cli
+    return $true
 }
 
 function Start-TrRun {
     <#  Starts transcribing the chosen file(s). Whisper must be ready.  #>
     param([string]$Key)
-    $cli = Find-WhisperCli -AppRoot $AppRoot
-    if (-not $cli -or @($script:TrFiles).Count -eq 0) { return $false }
+    $cpu = Find-WhisperCli -AppRoot $AppRoot
+    $gpu = ''
+    if (Get-TrUseGpu) { $gpu = Find-WhisperCli -AppRoot $AppRoot -Gpu }
+    if ((-not $cpu -and -not $gpu) -or @($script:TrFiles).Count -eq 0) { return $false }
+    $vad = ''
+    if ($trVad.Checked -and (Test-WhisperVad -AppRoot $AppRoot)) { $vad = Get-WhisperVadPath $AppRoot }
     $model = $script:WhisperModels[$Key]
     try {
         $script:TrJob = New-TranscribeJob -FFmpeg $script:Tools.FFmpeg -FFProbe $script:Tools.FFProbe `
-            -WhisperCli $cli -ModelPath (Get-WhisperModelPath -AppRoot $AppRoot -Key $Key) `
+            -CpuCli ([string]$cpu) -GpuCli ([string]$gpu) -VadPath $vad `
+            -ModelPath (Get-WhisperModelPath -AppRoot $AppRoot -Key $Key) `
             -ModelName $model.Model -Inputs $script:TrFiles -WorkDir $script:WorkDir
     } catch {
         Report-Problem $_.Exception.Message "Couldn't start"
@@ -2858,6 +3136,10 @@ $trTimer.Add_Tick({
         Set-TrBusy $false
         $trStatus.ForeColor = $Muted
         $trStatus.Text = ('Finished in {0}.' -f (Format-HMS $elapsed))
+        if ($job.Notes.Count -gt 0) {
+            $trStatus.Text += ' ' + [string]$job.Notes[0]
+            Add-PipeLog ([string]$job.Notes[0])
+        }
         $head = 'Done. Transcript saved beside the file.'
         if ($n -gt 1) { $head = ('Done. {0} transcripts saved, each beside its file.' -f $n) }
         Show-TrDone $outs $head
@@ -2921,6 +3203,7 @@ Add-DropHandlers -Drop $trDrop -Page $pgTr -CanDrop { (-not $script:TrBusy) -and
     Set-TrSource $files
 }
 foreach ($r in $trRadios.Values) { $r.Add_CheckedChanged({ Update-TrChoices }) }
+$trGpu.Add_CheckedChanged({ Update-TrChoices })
 
 # ===========================================================================
 #  Tab 4: Best moments
@@ -3192,6 +3475,13 @@ function Start-MoFind {
 
 $moFind.Add_Click({ [void](Start-MoFind) })
 
+function Get-MoCutVideos {
+    <#  Full paths of the video files a cutting run made (none for audio).  #>
+    param($Job)
+    return @($Job.Results | Where-Object { $_.Ok -and $_.Name -like '*.mp4' } |
+        ForEach-Object { Join-Path $Job.OutDir $_.Name })
+}
+
 function Complete-MoCut {
     $job = $script:MoClipJob
     $moTimer.Stop()
@@ -3200,6 +3490,7 @@ function Complete-MoCut {
     if (-not $job) { return }
     $made = @($job.Results | Where-Object { $_.Ok }).Count
     $elapsed = ([DateTime]::UtcNow - $job.StartedAt).TotalSeconds
+    $script:MoLastFiles = @(Get-MoCutVideos $job)
     $moOpen.Visible = $true
     if ($job.Failures.Count -eq 0 -and $made -eq $job.Total) {
         $moStatus.ForeColor = $Good
@@ -3313,6 +3604,7 @@ function Stop-MoRun {
     } elseif ($script:MoPhase -eq 'cutting' -and $script:MoClipJob) {
         $moTimer.Stop()
         $kept = @($script:MoClipJob.Results | Where-Object { $_.Ok }).Count
+        $script:MoLastFiles = @(Get-MoCutVideos $script:MoClipJob)
         Stop-ClipJob -Job $script:MoClipJob -CleanUp
         $script:MoClipJob = $null
         Set-MoBusy 'idle'
@@ -3381,19 +3673,40 @@ function Move-MoEdge {
     $sel = Get-MoSelected
     if (-not $sel) { $moStatus.ForeColor = $Muted; $moStatus.Text = 'Click a moment in the list first.'; return }
     $m = $sel.Moment
+    $at = $m.ClipEnd + $By
+    if ($Edge -eq 'start') { $at = $m.ClipStart + $By }
+    Set-MomentEdge -Rank $m.Rank -Edge $Edge -At $at
+}
+
+function Set-MomentEdge {
+    <#  Puts one moment's start or end at $At seconds (kept at least 5 s
+        long and inside the video), and updates its row. Used by the nudge
+        buttons and by the player's "Start here" / "End here".  #>
+    param([int]$Rank, [string]$Edge, [double]$At)
+    if ($script:MoPhase -ne 'idle' -or -not $script:MoInfo) { return }
+    $m = @($script:MoMoments | Where-Object { $_.Rank -eq $Rank }) | Select-Object -First 1
+    if (-not $m) { return }
     $dur = $script:MoInfo.Duration
     if ($Edge -eq 'start') {
-        $m.ClipStart = [Math]::Max(0.0, [Math]::Min($m.ClipEnd - 5.0, $m.ClipStart + $By))
+        $m.ClipStart = [Math]::Max(0.0, [Math]::Min($m.ClipEnd - 5.0, $At))
     } else {
-        $m.ClipEnd = [Math]::Min($dur, [Math]::Max($m.ClipStart + 5.0, $m.ClipEnd + $By))
+        $m.ClipEnd = [Math]::Min($dur, [Math]::Max($m.ClipStart + 5.0, $At))
     }
     # The file on disk (if any) no longer matches.
     $m.File = ''
     $m.Audio = ''
-    $sel.Item.SubItems[1].Text = ('{0} - {1}' -f (Format-TimeText $m.ClipStart), (Format-TimeText $m.ClipEnd))
-    $sel.Item.SubItems[2].Text = (Format-HMS ($m.ClipEnd - $m.ClipStart))
+    foreach ($item in $moList.Items) {
+        if ([int]$item.Tag -ne $Rank) { continue }
+        $item.SubItems[1].Text = ('{0} - {1}' -f (Format-TimeText $m.ClipStart), (Format-TimeText $m.ClipEnd))
+        $item.SubItems[2].Text = (Format-HMS ($m.ClipEnd - $m.ClipStart))
+    }
     $moStatus.ForeColor = $Muted
     $moStatus.Text = ('Moment {0} is now {1} - {2}.' -f $m.Rank, (Format-TimeText $m.ClipStart), (Format-TimeText $m.ClipEnd))
+    if ($script:Player -and $script:Player.Rank -eq $Rank) {
+        $script:Player.Start = $m.ClipStart
+        $script:Player.End = $m.ClipEnd
+        Update-PlayerLabel
+    }
 }
 
 function Set-MoRating {
@@ -3459,6 +3772,12 @@ $moOutBtn.Add_Click({
 $moAll.Add_Click({ foreach ($i in $moList.Items) { $i.Checked = $true } })
 $moNone.Add_Click({ foreach ($i in $moList.Items) { $i.Checked = $false } })
 $moOpen.Add_Click({ Open-InExplorer $script:MoOutDir })
+$moToVt.Add_Click({
+    $files = @($script:MoLastFiles | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+    if ($files.Count -eq 0 -or $script:VtJob) { return }
+    $main.SelectedTab = $pgVt
+    Set-VtSource $files
+})
 
 # Weights or the count changing only needs a re-score, which is quick.
 $onMoSetting = {
@@ -3474,28 +3793,292 @@ $moAfter.Add_ValueChanged($onMoSetting)
 $moSkipMenus.Add_CheckedChanged($onMoSetting)
 $moSnap.Add_CheckedChanged($onMoSetting)
 
+# ===========================================================================
+#  The in-app player: Windows Media Player's own control, in a window of the
+#  app's. It plays a stretch of a video straight from the source - nothing
+#  is cut first - and for a moment, "Start here" / "End here" move its
+#  edges to wherever playback is. Where Windows has no Media Player (the "N"
+#  editions, or it was removed), the default player is used instead.
+# ===========================================================================
+
+$script:PlayerSource = @'
+using System;
+using System.ComponentModel;
+using System.Windows.Forms;
+
+public class VsWmpHost : AxHost
+{
+    // Windows Media Player's ActiveX control.
+    public VsWmpHost() : base("6BF52A52-394A-11d3-B153-00C04F79FAA6") { }
+    public object Wmp { get { return GetOcx(); } }
+    public void StartInit() { ((ISupportInitialize)this).BeginInit(); }
+    public void FinishInit() { ((ISupportInitialize)this).EndInit(); }
+}
+'@
+$script:Player = $null
+$script:PlayerOk = $null              # untried / works / doesn't
+
+function Initialize-PlayerType {
+    if ($null -ne $script:PlayerOk) { return $script:PlayerOk }
+    $script:PlayerOk = $false
+    try {
+        if (-not ('VsWmpHost' -as [type])) {
+            Add-Type -TypeDefinition $script:PlayerSource -Language CSharp `
+                -ReferencedAssemblies System.Windows.Forms -ErrorAction Stop
+        }
+        $script:PlayerOk = $true
+    } catch { }
+    return $script:PlayerOk
+}
+
+function Update-PlayerLabel {
+    $p = $script:Player
+    if (-not $p -or $p.Form.IsDisposed) { return }
+    $pos = 0.0
+    try { $pos = [double]$p.Wmp.controls.currentPosition } catch { }
+    $what = $p.Title
+    if ($p.End -gt $p.Start) {
+        $what += ('     {0} - {1}  ({2})' -f (Format-TimeText $p.Start), (Format-TimeText $p.End), (Format-HMS ($p.End - $p.Start)))
+    }
+    $p.Label.Text = $what + ('     now at {0}' -f (Format-TimeText $pos))
+    $playing = $false
+    try { $playing = ([int]$p.Wmp.playState -eq 3) } catch { }
+    $p.BtnPause.Text = $(if ($playing) { 'Pause' } else { 'Play' })
+}
+
+function New-PlayerWindow {
+    <#  Builds and shows the player window. Throws if Media Player can't be
+        loaded, so the caller can fall back to the default player.  #>
+    $s = Get-Scale
+    $f = New-Object System.Windows.Forms.Form
+    $f.Text = 'Video Splitter - player'
+    $f.AutoScaleMode = 'None'
+    $f.ClientSize = New-Object System.Drawing.Size([int](960 * $s), [int](620 * $s))
+    $f.MinimumSize = New-Object System.Drawing.Size([int](560 * $s), [int](380 * $s))
+    $f.StartPosition = 'CenterScreen'
+    $f.BackColor = $Page
+    $f.Font = New-Font 9
+    $f.KeyPreview = $true
+    if ($form.Icon) { $f.Icon = $form.Icon }
+
+    $ax = New-Object VsWmpHost
+    $ax.Dock = 'Fill'
+    $bar = New-Object System.Windows.Forms.Panel
+    $bar.Dock = 'Bottom'
+    $bar.Height = [int](82 * $s)
+    $bar.BackColor = $Card
+    $bar.Padding = New-Object System.Windows.Forms.Padding([int](10 * $s), [int](4 * $s), [int](10 * $s), [int](4 * $s))
+
+    $lbl = New-Label '' 0 0 100 ([int](26 * $s)) (New-Font 9.5 'Regular' 'Segoe UI Semibold') $Ink
+    $lbl.Dock = 'Top'
+    $flow = New-Object System.Windows.Forms.FlowLayoutPanel
+    $flow.Dock = 'Fill'
+    $flow.WrapContents = $false
+    $flow.BackColor = $Card
+
+    $bh = [int](30 * $s)
+    $bReplay = New-SmallButton 'Replay' 0 0 ([int](80 * $s)) $bh
+    $bPause  = New-SmallButton 'Pause' 0 0 ([int](70 * $s)) $bh
+    $bBack   = New-SmallButton '<< 5 s' 0 0 ([int](66 * $s)) $bh
+    $bFwd    = New-SmallButton '5 s >>' 0 0 ([int](66 * $s)) $bh
+    $bStart  = New-SmallButton 'Start here' 0 0 ([int](92 * $s)) $bh
+    $bEnd    = New-SmallButton 'End here' 0 0 ([int](86 * $s)) $bh
+    $bOpen   = New-SmallButton 'Open in my player' 0 0 ([int](140 * $s)) $bh
+    $loop = New-Object System.Windows.Forms.CheckBox
+    $loop.Text = 'Loop'
+    $loop.Font = New-Font 9
+    $loop.Size = New-Object System.Drawing.Size([int](64 * $s), $bh)
+    $loop.Margin = New-Object System.Windows.Forms.Padding([int](10 * $s), 3, 3, 3)
+    foreach ($b in @($bPause, $bStart, $bEnd)) { $b.Font = New-Font 9 'Regular' 'Segoe UI Semibold'; $b.ForeColor = $Accent }
+    $tips.SetToolTip($bStart, "Move this moment's start to where the video is now")
+    $tips.SetToolTip($bEnd, "Move this moment's end to where the video is now")
+    $tips.SetToolTip($bReplay, 'Back to the start of the stretch')
+    foreach ($c in @($bReplay, $bPause, $bBack, $bFwd, $loop, $bStart, $bEnd, $bOpen)) { $flow.Controls.Add($c) }
+    $bar.Controls.Add($flow)
+    $bar.Controls.Add($lbl)
+
+    # Docking runs from the last control added back to the first, so the bar
+    # claims the bottom before the picture fills what is left.
+    $ax.StartInit()
+    $f.Controls.Add($ax)
+    $f.Controls.Add($bar)
+    $ax.FinishInit()
+
+    $timer = New-Object System.Windows.Forms.Timer
+    $timer.Interval = 200
+
+    $p = [PSCustomObject]@{
+        Form = $f; Ax = $ax; Wmp = $null; Timer = $timer; Label = $lbl; Loop = $loop
+        BtnPause = $bPause; BtnStart = $bStart; BtnEnd = $bEnd
+        Path = ''; Start = 0.0; End = 0.0; Rank = 0; Title = ''; Seeked = $true
+    }
+
+    $bReplay.Add_Click({
+        $p = $script:Player; if (-not $p) { return }
+        try { $p.Wmp.controls.currentPosition = $p.Start; $p.Wmp.controls.play() } catch { }
+    })
+    $bPause.Add_Click({ Switch-PlayerPause })
+    $bBack.Add_Click({ Move-PlayerBy -5 })
+    $bFwd.Add_Click({ Move-PlayerBy 5 })
+    $bStart.Add_Click({
+        $p = $script:Player; if (-not $p -or $p.Rank -le 0) { return }
+        $pos = 0.0; try { $pos = [double]$p.Wmp.controls.currentPosition } catch { }
+        Set-MomentEdge -Rank $p.Rank -Edge 'start' -At $pos
+    })
+    $bEnd.Add_Click({
+        $p = $script:Player; if (-not $p -or $p.Rank -le 0) { return }
+        $pos = 0.0; try { $pos = [double]$p.Wmp.controls.currentPosition } catch { }
+        Set-MomentEdge -Rank $p.Rank -Edge 'end' -At $pos
+    })
+    $bOpen.Add_Click({
+        $p = $script:Player; if (-not $p) { return }
+        try { $p.Wmp.controls.pause() } catch { }
+        Open-WithDefaultApp $p.Path
+    })
+    $f.Add_KeyDown({
+        param($sender, $e)
+        if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Space) { $e.Handled = $true; $e.SuppressKeyPress = $true; Switch-PlayerPause }
+        elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::Left) { $e.Handled = $true; Move-PlayerBy -5 }
+        elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::Right) { $e.Handled = $true; Move-PlayerBy 5 }
+    })
+    $timer.Add_Tick({ Step-Player })
+    $f.Add_FormClosed({
+        $p = $script:Player
+        $script:Player = $null
+        if ($p) {
+            try { $p.Timer.Stop(); $p.Timer.Dispose() } catch { }
+            try { $p.Wmp.close() } catch { }
+        }
+    })
+
+    $f.Show($form)
+    $p.Wmp = $ax.Wmp
+    if ($null -eq $p.Wmp) { throw 'Windows Media Player could not be loaded.' }
+    $p.Wmp.uiMode = 'full'
+    $p.Wmp.stretchToFit = $true
+    $p.Wmp.enableContextMenu = $false
+    $p.Wmp.settings.autoStart = $false
+    return $p
+}
+
+function Step-Player {
+    <#  The player's timer: jumps to the start once the file is open, and
+        stops (or loops) at the end of the stretch.  #>
+    $p = $script:Player
+    if (-not $p -or $p.Form.IsDisposed) { return }
+    try {
+        $w = $p.Wmp
+        if (-not $p.Seeked) {
+            if ([int]$w.openState -eq 13) {          # MediaOpen
+                $p.Seeked = $true
+                if ($p.Start -gt 0) { $w.controls.currentPosition = $p.Start }
+                $w.controls.play()
+            }
+        } elseif ($p.End -gt $p.Start -and [int]$w.playState -eq 3) {
+            if ([double]$w.controls.currentPosition -ge $p.End) {
+                if ($p.Loop.Checked) { $w.controls.currentPosition = $p.Start }
+                else { $w.controls.pause() }
+            }
+        }
+    } catch { }
+    Update-PlayerLabel
+}
+
+function Switch-PlayerPause {
+    $p = $script:Player; if (-not $p) { return }
+    try {
+        if ([int]$p.Wmp.playState -eq 3) { $p.Wmp.controls.pause() }
+        else {
+            # Pressing Play at the end of the stretch starts it again.
+            if ($p.End -gt $p.Start -and [double]$p.Wmp.controls.currentPosition -ge $p.End - 0.3) {
+                $p.Wmp.controls.currentPosition = $p.Start
+            }
+            $p.Wmp.controls.play()
+        }
+    } catch { }
+    Update-PlayerLabel
+}
+
+function Move-PlayerBy {
+    param([double]$By)
+    $p = $script:Player; if (-not $p) { return }
+    try { $p.Wmp.controls.currentPosition = [Math]::Max(0.0, [double]$p.Wmp.controls.currentPosition + $By) } catch { }
+    Update-PlayerLabel
+}
+
+function Show-Player {
+    <#  Plays $Path in the in-app player, from $Start to $End when given
+        (0 and 0 = the whole file). $Rank ties it to a Best moments row, which
+        turns on "Start here" / "End here". Returns $false if the player
+        can't be used here, so the caller falls back to the default player.  #>
+    param([string]$Path, [double]$Start = 0, [double]$End = 0, [string]$Title = '', [int]$Rank = 0)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    if (-not (Initialize-PlayerType)) { return $false }
+    try {
+        if (-not $script:Player -or $script:Player.Form.IsDisposed) { $script:Player = New-PlayerWindow }
+        $p = $script:Player
+        $p.Path = $Path
+        $p.Start = [Math]::Max(0.0, $Start)
+        $p.End = $End
+        $p.Rank = $Rank
+        $p.Title = $(if ($Title) { $Title } else { [System.IO.Path]::GetFileName($Path) })
+        $p.Seeked = $false
+        $p.BtnStart.Visible = ($Rank -gt 0)
+        $p.BtnEnd.Visible = ($Rank -gt 0)
+        $p.Form.Text = ('{0} - Video Splitter player' -f [System.IO.Path]::GetFileName($Path))
+        $p.Wmp.URL = $Path
+        $p.Timer.Start()
+        if (-not $p.Form.Visible) { $p.Form.Show($form) }
+        if ($p.Form.WindowState -eq 'Minimized') { $p.Form.WindowState = 'Normal' }
+        $p.Form.Activate()
+        Update-PlayerLabel
+        return $true
+    } catch {
+        $script:PlayerOk = $false
+        try { if ($script:Player) { $script:Player.Form.Dispose() } } catch { }
+        $script:Player = $null
+        return $false
+    }
+}
+
+function Clear-Previews {
+    <#  Throwaway preview copies from earlier. One still open in a player is
+        locked, and simply stays until next time.  #>
+    Get-ChildItem -LiteralPath $script:WorkDir -Filter 'preview_*.mp4' -ErrorAction SilentlyContinue |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+}
+
 function Show-MomentPreview {
-    <#  Plays a moment in the default player: the cut file if it has been
-        made, otherwise a quick throwaway copy of that stretch.  #>
+    <#  Plays the selected moment in the in-app player, straight from the
+        video. Without one: the cut file if it has been made, otherwise a
+        quick throwaway copy of that stretch, in the default player.  #>
     if (-not $script:MoInfo) { return }
     if ($moList.SelectedItems.Count -eq 0) { $moStatus.ForeColor = $Muted; $moStatus.Text = 'Click a moment in the list first.'; return }
     $rank = [int]$moList.SelectedItems[0].Tag
     $m = @($script:MoMoments | Where-Object { $_.Rank -eq $rank }) | Select-Object -First 1
     if (-not $m) { return }
+    $moStatus.ForeColor = $Muted
+    if (Show-Player -Path $script:MoInfo.Path -Start $m.ClipStart -End $m.ClipEnd -Title ('Moment {0}' -f $rank) -Rank $rank) {
+        $moStatus.Text = ('Playing moment {0}. "Start here" and "End here" in the player move its edges.' -f $rank)
+        return
+    }
     if ($m.File -and $script:MoOutDir) {
         $made = Join-Path $script:MoOutDir $m.File
-        if (Test-Path -LiteralPath $made) { Start-Process -FilePath $made; return }
+        if (Test-Path -LiteralPath $made) { Open-WithDefaultApp $made; return }
     }
     if ($script:MoPhase -ne 'idle') { return }
     $inv = [Globalization.CultureInfo]::InvariantCulture
     New-Item -ItemType Directory -Force -Path $script:WorkDir | Out-Null
-    $prev = Join-Path $script:WorkDir ('preview_moment{0:00}.mp4' -f $rank)
+    Clear-Previews
+    # A new name every time: an older preview may still be open (and locked)
+    # in the player, and must never be shown in place of this one.
+    $prev = Join-Path $script:WorkDir ('preview_moment{0:00}_{1}.mp4' -f $rank, [Guid]::NewGuid().ToString('N').Substring(0, 8))
     $argList = @('-hide_banner', '-nostdin', '-y', '-loglevel', 'error',
         '-ss', [string]::Format($inv, '{0:F3}', $m.ClipStart), '-i', $script:MoInfo.Path,
         '-t', [string]::Format($inv, '{0:F3}', ($m.ClipEnd - $m.ClipStart))) +
         (Get-StreamMaps -Info $script:MoInfo -Kind 'video') + @('-c', 'copy', $prev)
-    $moStatus.ForeColor = $Muted
     $moStatus.Text = ('Making a preview of moment {0}...' -f $rank)
+    $proc = $null
     try {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $script:Tools.FFmpeg
@@ -3508,15 +4091,20 @@ function Show-MomentPreview {
             Start-Sleep -Milliseconds 100
             [System.Windows.Forms.Application]::DoEvents()
         }
-        if (-not $proc.HasExited) { try { $proc.Kill() } catch { } }
-        if (Test-Path -LiteralPath $prev) {
-            Start-Process -FilePath $prev
+        $ok = $proc.HasExited -and $proc.ExitCode -eq 0
+        if (-not $proc.HasExited) { try { $proc.Kill(); $proc.WaitForExit(3000) | Out-Null } catch { } }
+        if ($ok -and (Test-Path -LiteralPath $prev)) {
+            Open-WithDefaultApp $prev
             $moStatus.Text = ('Previewing moment {0}.' -f $rank)
         } else {
+            Remove-Item -LiteralPath $prev -Force -ErrorAction SilentlyContinue
             $moStatus.Text = "The preview couldn't be made."
         }
     } catch {
+        Remove-Item -LiteralPath $prev -Force -ErrorAction SilentlyContinue
         $moStatus.Text = "The preview couldn't be made."
+    } finally {
+        if ($proc) { try { $proc.Dispose() } catch { } }
     }
 }
 $moList.Add_DoubleClick({ Show-MomentPreview })
@@ -3581,7 +4169,9 @@ function Set-PipeStatus {
 }
 
 function Start-Pipeline {
-    param([string[]]$Files, [bool]$DoTr, [bool]$DoMo)
+    <#  -Unattended: started by a finished download, when nobody may be at
+        the PC - so nothing here may stop and wait for a click.  #>
+    param([string[]]$Files, [bool]$DoTr, [bool]$DoMo, [switch]$Unattended)
     $Files = @($Files | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) })
     if ($Files.Count -eq 0) { return }
     if ($script:Pipe) {
@@ -3595,19 +4185,34 @@ function Start-Pipeline {
         return
     }
     if ($script:TrBusy -or $script:MoPhase -ne 'idle') {
-        Show-Problem 'The Transcribe or Best moments tab is busy. Wait for it to finish, then try again.' 'Run'
+        $busyMsg = 'The Transcribe or Best moments tab is busy. Wait for it to finish, then try again.'
+        if ($Unattended) { $dlPipeStatus.Text = 'Not started: ' + $busyMsg; return }
+        Show-Problem $busyMsg 'Run'
         return
     }
+    $note = ''
     if ($DoTr) {
-        # Downloads (if needed) happen now, while someone is here to say yes.
-        $main.SelectedTab = $pgTr
-        if (-not (Initialize-Whisper (Get-TrKey))) { return }
+        if ($Unattended) {
+            # The Download button already fetched what transcribing needs. If
+            # it still isn't there (the model was changed since), carry on
+            # without transcribing rather than wait on a question.
+            if (-not (Test-WhisperReady (Get-TrKey))) {
+                $DoTr = $false
+                $note = 'speech-to-text was not downloaded, so this run did not transcribe'
+                if (-not $DoMo) { $dlPipeStatus.Text = 'Not started: ' + $note + '.'; return }
+            }
+        } else {
+            # Downloads (if needed) happen now, while someone is here to say yes.
+            $main.SelectedTab = $pgTr
+            if (-not (Initialize-Whisper (Get-TrKey))) { return }
+        }
     }
     $script:Pipe = [PSCustomObject]@{
         Files = $Files; Index = -1; DoTr = $DoTr; DoMo = $DoMo
         Log = (New-Object System.Collections.ArrayList); Problems = 0; Event = ''
         Stage = ''; StartedAt = [DateTime]::UtcNow; Model = (Get-TrKey)
     }
+    if ($note) { [void]$script:Pipe.Log.Add(('{0}  {1}' -f (Get-Date).ToString('HH:mm'), $note)) }
     $dlPipeStop.Visible = $true
     $dlBatch.Enabled = $false
     Move-PipeNext
@@ -3737,6 +4342,250 @@ $dlBatch.Add_Click({
 })
 
 # ===========================================================================
+#  Tab 5: Vertical - behaviour
+# ===========================================================================
+
+$script:VtFiles = @()
+$script:VtJob = $null
+$script:VtOutDir = ''                  # '' = next to each video
+$script:VtLastOut = @()
+$vtTimer = New-Object System.Windows.Forms.Timer
+$vtTimer.Interval = 400
+
+function Get-VtStyle {
+    foreach ($k in $vtRadios.Keys) { if ($vtRadios[$k].Checked) { return $k } }
+    return 'crop'
+}
+
+function Update-VtControls {
+    $busy = ($null -ne $script:VtJob)
+    $one = (@($script:VtFiles).Count -eq 1)
+    foreach ($r in $vtRadios.Values) { $r.Enabled = -not $busy }
+    $vtPos.Enabled = (-not $busy) -and (Get-VtStyle) -eq 'crop'
+    $vtPosLbl.ForeColor = $(if ($vtPos.Enabled) { $Muted } else { $LineStrong })
+    $vtRange.Enabled = (-not $busy) -and $one
+    if (-not $one) { $vtRange.Checked = $false }
+    $vtStart.Enabled = $vtRange.Enabled -and $vtRange.Checked
+    $vtEnd.Enabled = $vtStart.Enabled
+    $vtQual.Enabled = -not $busy
+    $vtOutBtn.Enabled = -not $busy
+    $vtOutReset.Enabled = (-not $busy) -and [bool]$script:VtOutDir
+    $vtGo.Enabled = (-not $busy) -and @($script:VtFiles).Count -gt 0 -and $script:Tools.Ready
+    $vtStop.Visible = $busy
+    $vtBar.Visible = $busy
+    if ($busy) { $vtDrop.Panel.Cursor = [System.Windows.Forms.Cursors]::Default }
+    else { $vtDrop.Panel.Cursor = [System.Windows.Forms.Cursors]::Hand }
+}
+
+function Set-VtSource {
+    param([string[]]$Paths)
+    $Paths = @($Paths | Where-Object { $_ })
+    if ($Paths.Count -eq 0 -or -not $script:Tools.Ready -or $script:VtJob) { return }
+    $infos = @()
+    foreach ($p in $Paths) {
+        try {
+            $i = Get-VideoInfo -FFProbe $script:Tools.FFProbe -Path $p
+        } catch {
+            Show-Problem $_.Exception.Message "Can't use that file"
+            return
+        }
+        if ($i.Width -le 0) { Show-Problem ("This has no picture to turn vertical:`r`n" + $i.Name) "Can't use that file"; return }
+        $infos += $i
+    }
+    $script:VtFiles = @($infos | ForEach-Object { $_.Path })
+    Save-LastFolder $infos[0].Path
+    $total = 0.0
+    foreach ($i in $infos) { $total += $i.Duration }
+    if ($infos.Count -eq 1) {
+        $vtDrop.Title.Text = $infos[0].Name
+        $vtDrop.Sub.Text = Get-InfoLine $infos[0]
+        $vtDrop.Keys.Text = ('Saved as {0}_vertical.mp4, 1080 x 1920.' -f (Get-OutputStem $infos[0].Stem))
+        $script:SyncVt = $script:SharedStamp
+    } else {
+        $vtDrop.Title.Text = ('{0} videos' -f $infos.Count)
+        $vtDrop.Sub.Text = ('{0} in total   -   {1} ... {2}' -f (Format-HMS $total), $infos[0].Name, $infos[$infos.Count - 1].Name)
+        $vtDrop.Keys.Text = 'Each gets a _vertical.mp4 copy, 1080 x 1920.'
+    }
+    $vtDrop.Title.ForeColor = $Ink
+    $vtDoneHead.Visible = $false
+    $vtResult.Visible = $false
+    $vtOpen.Visible = $false
+    $vtPlay.Visible = $false
+    $vtStatus.ForeColor = $Muted
+    $vtStatus.Text = 'This one re-encodes the picture, so it takes a while: roughly real time for the standard quality.'
+    Update-VtControls
+}
+
+function Select-VtSource {
+    $dlg = New-Object System.Windows.Forms.OpenFileDialog
+    $dlg.Title = 'Choose the video(s) to make vertical copies of'
+    $dlg.Filter = 'Video files|*.mp4;*.mov;*.m4v;*.mkv;*.avi;*.wmv;*.webm|All files|*.*'
+    $dlg.Multiselect = $true
+    $dlg.InitialDirectory = Get-StartFolder
+    if ($dlg.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) { Set-VtSource @($dlg.FileNames) }
+}
+
+function Complete-VtRun {
+    $job = $script:VtJob
+    $vtTimer.Stop()
+    $script:VtJob = $null
+    Update-VtControls
+    if (-not $job) { return }
+    $lines = @()
+    $ok = @()
+    foreach ($it in $job.Items) {
+        if ($it.Ok) {
+            $ok += $it.Out
+            $lines += ('{0,-52}{1,8}{2,11}' -f (Format-FileFit ([System.IO.Path]::GetFileName($it.Out)) 51),
+                (Format-HMS $it.Actual), (Format-Size $it.Bytes))
+        } elseif ($it.Error) {
+            $lines += ('{0,-52}FAILED - {1}' -f (Format-FileFit ([System.IO.Path]::GetFileName($it.Out)) 51), $it.Error)
+        }
+    }
+    $script:VtLastOut = $ok
+    $vtResult.Lines = $lines
+    $vtResult.Visible = $true
+    $vtDoneHead.Visible = $true
+    $vtOpen.Visible = ($ok.Count -gt 0)
+    $vtPlay.Visible = ($ok.Count -gt 0)
+    $elapsed = ([DateTime]::UtcNow - $job.StartedAt).TotalSeconds
+    if ($ok.Count -eq $job.Total) {
+        $vtDoneHead.ForeColor = $Good
+        $vtDoneHead.Text = ('Done. {0} vertical cop{1} made.' -f $ok.Count, $(if ($ok.Count -eq 1) { 'y' } else { 'ies' }))
+        $vtStatus.ForeColor = $Muted
+        $vtStatus.Text = ('Finished in {0}.' -f (Format-HMS $elapsed))
+    } else {
+        $vtDoneHead.ForeColor = $Bad
+        $vtDoneHead.Text = ('{0} of {1} made - see the list.' -f $ok.Count, $job.Total)
+        $vtStatus.ForeColor = $Bad
+        $vtStatus.Text = 'Some did not come out.'
+    }
+}
+
+$vtGo.Add_Click({
+    if ($script:VtJob -or @($script:VtFiles).Count -eq 0) { return }
+    $st = 0.0; $en = 0.0
+    if ($vtRange.Checked -and @($script:VtFiles).Count -eq 1) {
+        $a = ConvertFrom-TimeText $vtStart.Text
+        $b = ConvertFrom-TimeText $vtEnd.Text
+        if ($null -eq $a -or $null -eq $b -or $b -le $a) {
+            Show-Problem 'Type a start and an end time, like 1:30 and 2:45, with the end after the start.' 'Only part of it'
+            return
+        }
+        $st = $a; $en = $b
+    }
+    $quality = 'fast'
+    if ($vtQual.SelectedIndex -eq 1) { $quality = 'best' }
+    try {
+        $job = New-VerticalJob -FFmpeg $script:Tools.FFmpeg -FFProbe $script:Tools.FFProbe -Inputs $script:VtFiles `
+            -Style (Get-VtStyle) -Position ([double]$vtPos.SelectedIndex / 4.0) -Quality $quality `
+            -OutDir $script:VtOutDir -Start $st -End $en -WorkDir $script:WorkDir
+    } catch {
+        Show-Problem $_.Exception.Message "Couldn't start"
+        return
+    }
+    # About 1 MB a second of tall 1080p, as a generous guess.
+    if (-not (Test-RoomOnDisk -NeedBytes ($job.TotalSeconds * 1MB) -Dir (Split-Path -Parent $job.Items[0].Out))) { return }
+    $script:VtJob = $job
+    $vtDoneHead.Visible = $false; $vtResult.Visible = $false; $vtOpen.Visible = $false; $vtPlay.Visible = $false
+    $vtBar.Value = 0
+    $vtStatus.ForeColor = $Muted
+    $vtStatus.Text = 'Starting...'
+    Update-VtControls
+    try {
+        if (-not (Start-NextVertical -Job $job)) { Complete-VtRun; return }
+    } catch {
+        Stop-VerticalJob -Job $job
+        $script:VtJob = $null
+        Update-VtControls
+        Show-Problem $_.Exception.Message "Couldn't start"
+        return
+    }
+    $vtTimer.Start()
+})
+
+$vtTimer.Add_Tick({
+    try {
+        $job = $script:VtJob
+        if (-not $job) { $vtTimer.Stop(); return }
+        $p = Read-VerticalProgress -Job $job
+        $vtBar.Value = [int][Math]::Min(1000, [Math]::Max(0, $p.Percent * 10))
+        $vtStatus.Text = ('Video {0} of {1}          {2:N0}%          {3}' -f $p.Number, $job.Total, $p.Percent, (Format-Approx $p.Eta))
+        if (-not $p.Running) {
+            Complete-Vertical -Job $job
+            if (-not (Start-NextVertical -Job $job)) { Complete-VtRun }
+        }
+    } catch {
+        if ($script:VtJob) { Stop-VerticalJob -Job $script:VtJob }
+        $vtTimer.Stop()
+        $script:VtJob = $null
+        Update-VtControls
+        $vtStatus.ForeColor = $Bad
+        $vtStatus.Text = 'Stopped before it could finish.'
+        Show-Problem $_.Exception.Message 'Vertical'
+    }
+})
+
+$vtStop.Add_Click({
+    $job = $script:VtJob
+    if (-not $job) { return }
+    $vtTimer.Stop()
+    Stop-VerticalJob -Job $job
+    $script:VtJob = $null
+    $made = @($job.Items | Where-Object { $_.Ok }).Count
+    Update-VtControls
+    $vtStatus.ForeColor = $Muted
+    $vtStatus.Text = 'Cancelled. The half-made copy was removed.'
+    if ($made -gt 0) {
+        $vtStatus.Text = ('Cancelled. The {0} finished cop{1} were kept.' -f $made, $(if ($made -eq 1) { 'y' } else { 'ies' }))
+        $script:VtLastOut = @($job.Items | Where-Object { $_.Ok } | ForEach-Object { $_.Out })
+        $vtOpen.Visible = $true
+        $vtPlay.Visible = $true
+    }
+})
+
+$vtOutBtn.Add_Click({
+    $start = $script:VtOutDir
+    if (-not $start -and @($script:VtFiles).Count -gt 0) { $start = Split-Path -Parent $script:VtFiles[0] }
+    $picked = Select-Folder -Title 'Choose where to save the vertical copies' -StartIn (Get-StartFolder $start)
+    if (-not $picked) { return }
+    $script:VtOutDir = $picked
+    $vtOut.Text = $picked
+    $vtOut.ForeColor = $Ink
+    Update-VtControls
+})
+$vtOutReset.Add_Click({
+    $script:VtOutDir = ''
+    $vtOut.Text = 'Next to each video'
+    $vtOut.ForeColor = $Muted
+    Update-VtControls
+})
+$vtOpen.Add_Click({ if (@($script:VtLastOut).Count -gt 0) { Open-InExplorer $script:VtLastOut[0] } })
+$vtPlay.Add_Click({
+    $f = @($script:VtLastOut | Where-Object { Test-Path -LiteralPath $_ })
+    if ($f.Count -eq 0) { return }
+    $pick = $f[0]
+    if ($f.Count -gt 1) {
+        $dlg = New-Object System.Windows.Forms.OpenFileDialog
+        $dlg.Title = 'Choose a vertical copy to play'
+        $dlg.Filter = 'MP4|*.mp4|All files|*.*'
+        $dlg.InitialDirectory = Split-Path -Parent $f[0]
+        if ($dlg.ShowDialog($form) -ne [System.Windows.Forms.DialogResult]::OK) { return }
+        $pick = $dlg.FileName
+    }
+    if (-not (Show-Player -Path $pick)) { Open-WithDefaultApp $pick }
+})
+foreach ($r in $vtRadios.Values) { $r.Add_CheckedChanged({ Update-VtControls }) }
+$vtRange.Add_CheckedChanged({ Update-VtControls })
+foreach ($c in @($vtDrop.Panel, $vtDrop.Title, $vtDrop.Sub, $vtDrop.Keys)) {
+    $c.Add_Click({ if (-not $script:VtJob -and $script:Tools.Ready) { Select-VtSource } })
+}
+Add-DropHandlers -Drop $vtDrop -Page $pgVt -CanDrop { (-not $script:VtJob) -and $script:Tools.Ready } -OnFiles {
+    param($files)
+    Set-VtSource $files
+}
+
+# ===========================================================================
 #  Remembering settings between sessions (%APPDATA%\VideoSplitter)
 # ===========================================================================
 
@@ -3753,6 +4602,11 @@ function Save-Settings {
         $d['splitSave'] = $saveAs.SelectedIndex
         $d['splitPieces'] = [int]$spin.Value
         $d['trModel'] = Get-TrKey
+        $d['trGpu'] = $trGpu.Checked
+        $d['trVad'] = $trVad.Checked
+        $d['vtStyle'] = Get-VtStyle
+        $d['vtPos'] = $vtPos.SelectedIndex
+        $d['vtQuality'] = $vtQual.SelectedIndex
         $d['moCount'] = [int]$moCount.Value
         $d['moBefore'] = [int]$moBefore.Value
         $d['moAfter'] = [int]$moAfter.Value
@@ -3784,6 +4638,11 @@ function Restore-Settings {
     & $set 'splitSave' { param($v) $saveAs.SelectedIndex = [Math]::Max(0, [Math]::Min(2, [int]$v)) }
     & $set 'splitPieces' { param($v) $spin.Value = [decimal][Math]::Max(2, [Math]::Min(99, [int]$v)) }
     & $set 'trModel' { param($v) if ($trRadios.Contains([string]$v)) { $trRadios[[string]$v].Checked = $true } }
+    & $set 'trGpu' { param($v) $trGpu.Checked = [bool]$v }
+    & $set 'trVad' { param($v) $trVad.Checked = [bool]$v }
+    & $set 'vtStyle' { param($v) if ($vtRadios.Contains([string]$v)) { $vtRadios[[string]$v].Checked = $true } }
+    & $set 'vtPos' { param($v) $vtPos.SelectedIndex = [Math]::Max(0, [Math]::Min(4, [int]$v)) }
+    & $set 'vtQuality' { param($v) $vtQual.SelectedIndex = [Math]::Max(0, [Math]::Min(1, [int]$v)) }
     & $set 'moCount' { param($v) $moCount.Value = [decimal][Math]::Max(1, [Math]::Min(100, [int]$v)) }
     & $set 'moBefore' { param($v) $moBefore.Value = [decimal][Math]::Max(0, [Math]::Min(600, [int]$v)) }
     & $set 'moAfter' { param($v) $moAfter.Value = [decimal][Math]::Max(0, [Math]::Min(600, [int]$v)) }
@@ -3809,7 +4668,8 @@ $playOut.Add_Click({
     $dlg.Title = 'Choose a piece or clip to play'
     $dlg.Filter = 'Video and audio|*.mp4;*.m4a;*.mp3;*.aac;*.opus;*.ogg;*.wav;*.mka;*.flac|All files|*.*'
     $dlg.InitialDirectory = $script:OutDir
-    if ($dlg.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) { Start-Process -FilePath $dlg.FileName }
+    if ($dlg.ShowDialog($form) -ne [System.Windows.Forms.DialogResult]::OK) { return }
+    if (-not (Show-Player -Path $dlg.FileName)) { Open-WithDefaultApp $dlg.FileName }
 })
 $openFolder.Add_VisibleChanged({ $playOut.Visible = $openFolder.Visible })
 $openFolder.Add_LocationChanged({
@@ -3860,6 +4720,7 @@ $main.Add_SelectedIndexChanged({
         elseif ($page -eq $pgSplit) { Set-SplitLayout; Set-ClipsLayout }
         elseif ($page -eq $pgTr) { Set-TranscribeLayout; Update-TrChoices }
         elseif ($page -eq $pgMo) { Set-MomentsLayout }
+        elseif ($page -eq $pgVt) { Set-VerticalLayout; Update-VtControls }
         Sync-TabVideo
     } catch {
         Show-Problem $_.Exception.Message
@@ -3880,6 +4741,7 @@ $form.Add_DragDrop({
     $page = $main.SelectedTab
     if ($page -eq $pgTr) { if (-not $script:TrBusy) { Set-TrSource $files } }
     elseif ($page -eq $pgMo) { if ($script:MoPhase -eq 'idle') { Set-MoSource $files[0] } }
+    elseif ($page -eq $pgVt) { if (-not $script:VtJob) { Set-VtSource $files } }
     else {
         if (Test-CanBrowse) {
             if ($page -ne $pgSplit) {
@@ -3901,6 +4763,7 @@ function Get-BusyWork {
     if ($script:TrBusy) { $busy += 'transcribing' }
     if ($script:MoPhase -eq 'analysing') { $busy += 'finding moments' }
     if ($script:MoPhase -eq 'cutting') { $busy += 'cutting moments' }
+    if ($script:VtJob) { $busy += 'making vertical copies' }
     return $busy
 }
 
@@ -3919,7 +4782,7 @@ $form.Add_FormClosing({
         }
         $script:Closing = $true
         $script:Pipe = $null
-        foreach ($t in @($timer, $dlTimer, $trTimer, $moTimer, $pipeTimer)) { try { $t.Stop() } catch { } }
+        foreach ($t in @($timer, $dlTimer, $trTimer, $moTimer, $pipeTimer, $vtTimer)) { try { $t.Stop() } catch { } }
         if ($script:Phase -eq 'running') {
             $script:Phase = 'idle'
             if ($script:ClipJob) { Stop-ClipJob -Job $script:ClipJob -CleanUp; $script:ClipJob = $null }
@@ -3930,6 +4793,7 @@ $form.Add_FormClosing({
         if ($script:TrJob) { try { Stop-TranscribeJob -Job $script:TrJob } catch { }; $script:TrJob = $null }
         if ($script:MoSignalJob) { try { $script:MoSignalJob.Cancel() } catch { }; $script:MoSignalJob = $null }
         if ($script:MoClipJob) { try { Stop-ClipJob -Job $script:MoClipJob -CleanUp } catch { }; $script:MoClipJob = $null }
+        if ($script:VtJob) { try { Stop-VerticalJob -Job $script:VtJob } catch { }; $script:VtJob = $null }
     } elseif (-not $script:Finishing) {
         $script:Closing = $true
         $script:Pipe = $null
@@ -4008,6 +4872,8 @@ $form.Add_Shown({
     Set-ClipsLayout
     Set-TranscribeLayout
     Set-MomentsLayout
+    Set-VerticalLayout
+    Update-VtControls
     Set-NavState
     Set-SegState
     Update-GoText
@@ -4050,11 +4916,11 @@ function Apply-UiScale {
 }
 Apply-UiScale
 
-$form.Add_FormClosed({ Save-Settings })
+$form.Add_FormClosed({ Save-Settings; try { Clear-Previews } catch { } })
 
 [void]$form.ShowDialog()
 
-foreach ($t in @($timer, $dlTimer, $trTimer, $moTimer, $pipeTimer)) { try { $t.Dispose() } catch { } }
+foreach ($t in @($timer, $dlTimer, $trTimer, $moTimer, $pipeTimer, $vtTimer)) { try { $t.Dispose() } catch { } }
 try { if ($script:Job) { Remove-SplitJob -Job $script:Job } } catch { }
 try { if ($script:ClipJob) { Remove-ClipJob -Job $script:ClipJob } } catch { }
 $form.Dispose()

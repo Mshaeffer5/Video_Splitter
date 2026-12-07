@@ -7,6 +7,7 @@
 # ============================================================================
 
 $script:YtDlpSource = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe'
+$script:YtDlpSums = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS'
 
 # Saved beside the video. Same names yt-dlp itself uses, so a video that was
 # downloaded by hand with yt-dlp is picked up the same way.
@@ -96,8 +97,68 @@ function Install-YtDlp {
         Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
         throw 'The yt-dlp download came back incomplete. Please try again.'
     }
+    # yt-dlp publishes the checksum of every file in each release.
+    try {
+        $sum = Find-Sha256 (Get-WebText $script:YtDlpSums) (Split-Path -Leaf $script:YtDlpSource)
+        Test-Sha256 -Path $tmp -Expected $sum -What 'yt-dlp'
+    } catch {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        throw
+    }
     Move-Item -LiteralPath $tmp -Destination $target -Force
+    $script:YtDlpCheckedAt = [DateTime]::UtcNow       # brand new - no need to update it
     return $target
+}
+
+$script:YtDlpCheckedAt = [DateTime]::MinValue
+
+function Update-YtDlp {
+    <#  Runs "yt-dlp -U", which swaps in the newest yt-dlp if there is one.
+        YouTube changes things often and an old yt-dlp is the usual reason a
+        download fails, so this runs before each download - at most once
+        every 30 minutes, so a batch doesn't ask over and over.
+
+        Never stops a download: offline, or a copy that can't update itself
+        (one installed with pip or winget), it just carries on with the copy
+        there is. $OnWait is called about every 100 ms to keep the window
+        painting. Returns a short line for the status, or ''.  #>
+    param([Parameter(Mandatory = $true)][string]$YtDlp, [scriptblock]$OnWait = $null, [int]$TimeoutSec = 90)
+    if (([DateTime]::UtcNow - $script:YtDlpCheckedAt).TotalMinutes -lt 30) { return '' }
+    $script:YtDlpCheckedAt = [DateTime]::UtcNow
+    $proc = $null
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $YtDlp
+        $psi.Arguments = '-U --no-colors'
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+        $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+        $psi.WorkingDirectory = Split-Path -Parent $YtDlp
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $until = [DateTime]::UtcNow.AddSeconds($TimeoutSec)
+        while (-not $proc.WaitForExit(100)) {
+            if ($OnWait) { & $OnWait }
+            if ([DateTime]::UtcNow -gt $until) {
+                try { $proc.Kill() } catch { }
+                return 'Skipped the yt-dlp update check (no answer).'
+            }
+        }
+        $text = ''
+        try { if ($outTask.Wait(2000)) { $text += [string]$outTask.Result } } catch { }
+        try { if ($errTask.Wait(2000)) { $text += "`n" + [string]$errTask.Result } } catch { }
+        $m = [regex]::Match($text, '(?i)Updated yt-dlp to\s+(\S+)')
+        if ($m.Success) { return ('Updated yt-dlp to {0}.' -f $m.Groups[1].Value) }
+        return ''
+    } catch {
+        return ''
+    } finally {
+        if ($proc) { try { $proc.Dispose() } catch { } }
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -645,8 +706,9 @@ function Export-StreamSummary {
 function Copy-SidecarFiles {
     <#  Copies a video's data files (stats, chat, captions, summary) into the
         folder its pieces went to, so everything about the video sits
-        together. Only small data files whose names start with the video's
-        name are copied - never other videos. Returns how many were copied.  #>
+        together. Only small data files (25 MB at most) whose names start
+        with the video's name are copied - never other videos. Returns how
+        many were copied.  #>
     param(
         [Parameter(Mandatory = $true)]$Info,
         [Parameter(Mandatory = $true)][string]$OutDir
@@ -670,6 +732,10 @@ function Copy-SidecarFiles {
                 $name.StartsWith($stem + ' - ', [StringComparison]::OrdinalIgnoreCase)
         if (-not $mine) { continue }
         if ($okExt -notcontains $f.Extension.ToLowerInvariant()) { continue }
+        # The chat replay of a long stream runs to hundreds of MB, and its
+        # times belong to the whole video, not to the pieces - so big files
+        # stay where they are.
+        if ($f.Length -gt 25MB) { continue }
         try {
             Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $OutDir $name) -Force
             $n++

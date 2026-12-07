@@ -330,16 +330,18 @@ function Set-SpeechEdges {
     for ($i = 0; $i -lt $segs.Count; $i++) { $starts[$i] = [double]$segs[$i].Start }
     foreach ($m in $Moments) {
         $i = Find-SegmentAt $starts $segs $m.ClipStart
+        # Either edge only moves if the clip still fits the 2-minute cap.
         if ($i -ge 0) {
-            $s0 = [double]$segs[$i].Start
-            if ($s0 -lt $m.ClipStart -and $m.ClipStart - $s0 -le $MaxShift) { $m.ClipStart = [Math]::Max(0.0, $s0) }
+            $s0 = [Math]::Max(0.0, [double]$segs[$i].Start)
+            if ($s0 -lt $m.ClipStart -and $m.ClipStart - $s0 -le $MaxShift -and
+                ($m.ClipEnd - $s0) -le $script:ClipMaxSec) { $m.ClipStart = $s0 }
         }
         $j = Find-SegmentAt $starts $segs ($m.ClipEnd - 0.05)
         if ($j -ge 0) {
-            $e0 = [double]$segs[$j].End
+            $e0 = [Math]::Min($Duration, [double]$segs[$j].End)
             if ($e0 -gt $m.ClipEnd -and $e0 - $m.ClipEnd -le $MaxShift -and
-                ($e0 - $m.ClipStart) -le $script:ClipMaxSec + $MaxShift) {
-                $m.ClipEnd = [Math]::Min($Duration, $e0)
+                ($e0 - $m.ClipStart) -le $script:ClipMaxSec) {
+                $m.ClipEnd = $e0
             }
         }
     }
@@ -348,8 +350,9 @@ function Set-SpeechEdges {
 function Repair-MomentOverlaps {
     <#  Growing clips (to the minimum length, or out to a sentence) can make
         neighbours overlap; where that happens they meet halfway between the
-        two moments.  #>
-    param($Moments)
+        two moments. A clip that ends up under the 30-second minimum then
+        grows on its free side, as far as the room there allows.  #>
+    param($Moments, [double]$Duration = [double]::MaxValue)
     $byTime = @($Moments | Sort-Object ClipStart)
     for ($i = 0; $i -lt $byTime.Count - 1; $i++) {
         $a = $byTime[$i]; $b = $byTime[$i + 1]
@@ -357,6 +360,16 @@ function Repair-MomentOverlaps {
             $cut = ($a.End + $b.Start) / 2.0
             $a.ClipEnd = [Math]::Max($a.End, $cut)
             $b.ClipStart = [Math]::Min($b.Start, $cut)
+            if (($a.ClipEnd - $a.ClipStart) -lt $script:ClipMinSec) {
+                $floor = 0.0
+                if ($i -gt 0) { $floor = $byTime[$i - 1].ClipEnd }
+                $a.ClipStart = [Math]::Max($floor, $a.ClipEnd - $script:ClipMinSec)
+            }
+            if (($b.ClipEnd - $b.ClipStart) -lt $script:ClipMinSec) {
+                $ceiling = $Duration
+                if ($i + 2 -lt $byTime.Count) { $ceiling = [Math]::Min($ceiling, [Math]::Max($b.ClipEnd, $byTime[$i + 2].ClipStart)) }
+                $b.ClipEnd = [Math]::Min($ceiling, $b.ClipStart + $script:ClipMinSec)
+            }
         }
     }
 }
@@ -443,7 +456,7 @@ function Find-BestMoments {
         }
     }
     if ($Snap) { Set-SpeechEdges -Moments $out -Transcript $Transcript -Duration $Info.Duration }
-    Repair-MomentOverlaps $out
+    Repair-MomentOverlaps -Moments $out -Duration $Info.Duration
     Set-MomentText -Moments $out -Transcript $Transcript
     return $out
 }
@@ -460,13 +473,22 @@ function Search-TranscriptMoments {
         [double]$After = 10,
         [switch]$Snap
     )
-    $terms = @($Query.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $terms = @($Query.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_.TrimEnd('*') })
     if ($terms.Count -eq 0) { return @() }
+    # Whole words only: "no" must not match "know" or "nothing". Spaces in a
+    # phrase match any run of spaces, and a term ending in "*" matches any
+    # ending ("laugh*" finds laughing, laughed).
+    $rxs = @{}
+    foreach ($t in $terms) {
+        $body = [regex]::Escape($t.TrimEnd('*')) -replace '(\\ )+', '\s+'
+        if ($t.EndsWith('*')) { $body += '\w*' }
+        $rxs[$t] = [regex]::new('(?<!\w)' + $body + '(?!\w)', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    }
     $hits = New-Object System.Collections.Generic.List[object]
     foreach ($seg in $Transcript.Segments) {
         $text = [string]$seg.Text
         foreach ($t in $terms) {
-            if ($text.IndexOf($t, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            if ($rxs[$t].IsMatch($text)) {
                 $hits.Add([PSCustomObject]@{ Start = [double]$seg.Start; End = [double]$seg.End; Term = $t })
                 break
             }
@@ -513,7 +535,7 @@ function Search-TranscriptMoments {
         }
     }
     if ($Snap) { Set-SpeechEdges -Moments $out -Transcript $Transcript -Duration $Info.Duration }
-    Repair-MomentOverlaps $out
+    Repair-MomentOverlaps -Moments $out -Duration $Info.Duration
     Set-MomentText -Moments $out -Transcript $Transcript
     return $out
 }
@@ -649,7 +671,7 @@ function New-MomentClipPlan {
             Name  = '' }
     }
     $plan = New-ClipPlan -Rows $rows -Info $Info -Output $Output
-    $stem = Get-SafeStem $Info.Stem
+    $stem = Get-OutputStem $Info.Stem
     $i = 0
     foreach ($c in $plan.Clips) {
         $m = @($Moments)[$c.Row - 1]
@@ -687,6 +709,23 @@ function Export-MomentReport {
     New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
     $bom = New-Object System.Text.UTF8Encoding($true)
     $inv = [Globalization.CultureInfo]::InvariantCulture
+
+    # An earlier run's report still describes the clips it cut, which stay in
+    # the folder - so it is kept under its own date rather than overwritten.
+    foreach ($old in @('best moments.csv', 'best moments.txt')) {
+        $p = Join-Path $OutDir $old
+        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
+        try {
+            $when = (Get-Item -LiteralPath $p).LastWriteTime.ToString('yyyy-MM-dd HHmm')
+            $ext = [System.IO.Path]::GetExtension($old)
+            $keep = Join-Path $OutDir ('best moments ({0}){1}' -f $when, $ext)
+            $k = 2
+            while (Test-Path -LiteralPath $keep) {
+                $keep = Join-Path $OutDir ('best moments ({0} {1}){2}' -f $when, $k, $ext); $k++
+            }
+            Move-Item -LiteralPath $p -Destination $keep
+        } catch { }
+    }
 
     $head = @('Rank', 'File', 'Audio file', 'Clip start', 'Clip end', 'Clip length', 'Moment start', 'Moment end',
               'Peak', 'Score', 'Reason')

@@ -4,9 +4,9 @@ VIDEO SPLITTER
 Cuts up a large video without re-encoding anything. Resolution, aspect
 ratio, bitrate and colour come through exactly as they were, and the audio
 is copied bit-for-bit. A 15 GB file takes minutes, because it is a copy,
-not a conversion.
+not a conversion. (The Vertical tab is the one exception - see below.)
 
-Four tabs along the top, and the video you are working on is passed
+Five tabs along the top, and the video you are working on is passed
 along between them:
 
   1 Download       a YouTube video, plus its views, chat replay, captions
@@ -16,6 +16,7 @@ along between them:
   4 Best moments   finds the highlights from the sound, the chat, the
                    "most replayed" graph and the transcript - then cuts
                    the ones you tick
+  5 Vertical       9:16 copies for Shorts, TikTok and Reels
 
 Everything runs on your own PC. No accounts, no API keys, nothing paid.
 
@@ -45,10 +46,16 @@ SPLIT TAB
 ---------
 Drag your video onto the box, or click it to browse. Check where it will
 save, or click "Change..." to pick a folder in the usual Explorer window.
-Every run goes into a NEW folder inside the one you pick, named after the
-first 20 characters of the video - so "I Am Not Responsible For Any Slurs
-Today.mp4" saves into ...\I Am Not Responsible\. Until you pick, it uses
-the video's folder.
+Everything goes into a folder of its own inside the one you pick, named
+after the first 20 characters of the video - so "I Am Not Responsible For
+Any Slurs Today.mp4" saves into ...\I Am Not Responsible ~3fa21c\. The
+short tag on the end keeps two videos whose names start the same (two
+days of the same stream, say) out of each other's folders; for a YouTube
+download it is the video's id. Until you pick, it uses the video's folder.
+
+Very long names (YouTube titles run to 150 characters) are shortened to 80
+in the files the app writes, keeping the [videoid], so the full path stays
+inside what Windows allows.
 
 Then pick one of its two inner tabs, Even pieces or Timestamp clips, and
 choose what to save from the "Save" list beside Step 3:
@@ -94,7 +101,16 @@ Getting a long list in
         1:30 to 2:45
         00:10:00 00:12:30 Closing
 
-    Anything it can't read is skipped, and it tells you how many.
+    A chapter list - a start time and a name on each line, as in a YouTube
+    description - works too: each chapter runs until the next one starts,
+    and the last one to the end of the video.
+
+        0:00 Intro
+        4:12 First teamfight
+        11:30 Baron steal
+
+    Long dashes from Word or a web page are fine. Anything it can't read
+    is skipped, and it tells you how many.
 
 A time it can't read is caught before it reaches the list, with a red
 note under the boxes saying what is wrong. The line at the bottom keeps
@@ -103,6 +119,10 @@ until every clip is good.
 
 "Remove" deletes the clips you have selected (the Delete key does too).
 "Clear all" empties the list. Cancelling part way through keeps the clips that already finished.
+
+Clips from an earlier run are never deleted. If this run would use the
+same names (clip01, clip02...), it asks first: replace them, or keep them
+and number the new clips after them.
 
 
 DOWNLOAD TAB
@@ -129,6 +149,13 @@ shown on the Download tab at the end, instead of stopping at a message.
 It uses yt-dlp, the free tool that fetches YouTube videos. If you already
 have yt-dlp.exe in a "yt-dlp" folder inside Videos, it uses that one;
 otherwise it downloads it (about 18 MB) into the app's own folder, once.
+YouTube changes things often, and an old yt-dlp is the usual reason a
+download fails, so before each download the app has yt-dlp update itself
+to the newest version (a few seconds; at most once every 30 minutes).
+
+If "Then transcribe it" is ticked and the speech-to-text engine or model
+isn't downloaded yet, it asks about that when you click Download - so the
+run never sits waiting for an answer while you are away.
 
 "Also save the stream data" (on by default) then fetches everything else
 YouTube has on the video, saved beside it with the same name:
@@ -162,19 +189,36 @@ Only download videos you have the right to use.
 TRANSCRIBE TAB
 --------------
 Turns speech into text with whisper.cpp - free, and it runs on your own
-processor, so nothing is uploaded anywhere. Drag on a video, or one or
-more audio files (the .m4a files the Split tab makes work well), and
-pick how careful it should be:
+PC, so nothing is uploaded anywhere. Drag on a video, or one or more
+audio files (the .m4a files the Split tab makes work well), and pick how
+careful it should be:
 
-  Fast        base.en     148 MB model   quickest, misses more words
-  Balanced    small.en    488 MB model   the default - a good trade-off
-  Accurate    medium.en   1.5 GB model   best, and about three times slower
+  Fast        base.en          148 MB model   quickest, misses more words
+  Balanced    small.en         488 MB model   the default - a good trade-off
+  Accurate    medium.en        1.5 GB model   careful, about three times slower
+  Best        large-v3-turbo   574 MB model   the most accurate; fast on a
+                                              graphics card, slow without one
 
-The first time, it asks before downloading the engine (about 8 MB) and
-the model you picked, into app\whisper\. Each model is downloaded once.
-The tab shows a rough time for your file: Balanced takes about 1-2 hours
-for 6 hours of sound on a typical laptop, using every processor thread.
-Cancel stops it at any point.
+Use the NVIDIA graphics card (on by default when the PC has one): runs
+whisper on the card instead of the processor - many times faster; a
+six-hour stream takes minutes rather than hours. It is a separate, one-time
+download of about 650 MB, because it carries NVIDIA's CUDA libraries.
+Without an NVIDIA card the box is greyed out. If the card version fails
+on your PC, the rest of the file carries on on the processor by itself.
+
+Skip silence and music (voice detection, on by default): a tiny extra
+model (under 1 MB) finds where somebody is actually talking. Whisper
+makes up text over silence and music ("Thank you for watching!"), which
+on a long stream is a lot of it; this stops that.
+
+The first time, it asks before downloading what the settings need into
+app\whisper\ - the engine (about 9 MB), the model you picked, and the
+extras above. Each is downloaded once, and checked against its published
+checksum. The tab shows a rough time for your file. Cancel stops it at
+any point.
+
+Long recordings are heard in 30-minute pieces, each running 30 seconds
+into the next, so a sentence that crosses the join comes out whole.
 
 You get three files beside the video or audio file:
 
@@ -236,10 +280,23 @@ transcript: every place they are said is listed, in time order, padded
 and merged the same way, ready to cut.
 
 THE LIST. Click a moment, then:
-  Play                 plays it in your video player (or double-click it)
+  Play                 plays it in the app's own player (or double-click it)
   << Start / Start >>  starts it 5 seconds earlier / later
   << End / End >>      ends it 5 seconds earlier / later
   Good / Bad           rates it
+
+THE PLAYER. Play opens a player window that plays the moment straight
+from the video - nothing is cut first - and stops at its end (tick Loop to
+go round again). "Start here" and "End here" move the moment's start or
+end to wherever the video is, so you can trim it by eye; the list updates
+as you go. Space pauses, the arrow keys jump 5 seconds, and "Open in my
+player" hands the video to your usual player. The same player opens from
+the Split and Vertical tabs. It is Windows Media Player's own engine; on a
+PC without Media Player, Play uses your default player instead.
+
+SEARCHING matches whole words: "no" finds "no" and "no way" but not "know"
+or "nothing". End a word with * to match any ending (laugh* finds laughing,
+laughed).
 
 TUNING THE WEIGHTS. Ratings are kept per streamer (the channel name from
 the download). Once you have rated at least 3 good and 3 bad moments,
@@ -261,8 +318,9 @@ want (double-click one to preview it), then click Cut Selected.
 Moments less than 15 seconds apart count as one moment and come out as one
 longer clip, and clips whose padding would overlap are joined too, so no
 footage appears twice. Every clip, padding included, is between 30 seconds
-and 2 minutes long: a short one is widened on both sides, and a merged
-moment stops growing once it would pass 2 minutes. Files are named by rank and start time:
+and 2 minutes long: a short one is widened on both sides, a merged moment
+stops growing once it would pass 2 minutes, and not cutting mid-sentence
+never pushes a clip past 2 minutes. Files are named by rank and start time:
 
     MyVideo_moment01_1h23m45s.mp4      (#1 is the best)
     MyVideo_moment01_1h23m45s.m4a      with Audio or Both
@@ -271,7 +329,34 @@ The folder also gets "best moments.txt" and "best moments.csv": every
 moment's times, score, reason and signal values - and, if there is a
 transcript, what was said during it. Transcribe first and the .txt is
 enough for someone (or Claude) to judge which moments are really the
-funniest without watching them.
+funniest without watching them. Cutting again into the same folder keeps
+the earlier report, renamed with its date, since its clips stay too.
+
+"Make vertical..." (it appears once moments are cut) sends the cut clips
+to the Vertical tab.
+
+
+VERTICAL TAB
+------------
+Makes 9:16 copies (1080 x 1920) for YouTube Shorts, TikTok and Reels.
+Drag on one video or many - the clips from Best moments are a good fit -
+and choose how a wide picture fits a tall screen:
+
+  Crop to fill the screen   fills it by cutting the sides off. "Keep"
+                            chooses which part stays: the centre, either
+                            edge, or between.
+  Blurred background        the whole picture across the middle, on a
+                            blurred, zoomed copy of itself
+  Black bars                the whole picture, black above and below
+
+With one video you can tick "Only part of it" and give a start and end.
+Each copy is saved as MyVideo_vertical.mp4 next to its video, or in a
+folder you pick; nothing is ever overwritten.
+
+This is the one tab that re-encodes: a picture can't be turned tall by
+copying it. Standard quality takes roughly as long as the video plays;
+High is slower and a little sharper. The sound is saved as AAC, which
+every phone app takes.
 
 
 SAVING AUDIO
@@ -372,6 +457,10 @@ The download fails
     network blocks it, you can install FFmpeg yourself and drop
     ffmpeg.exe and ffprobe.exe into: app\ffmpeg\bin
 
+A download says it didn't match its checksum
+    The file arrived damaged, or changed on the server while it was
+    being fetched. Nothing was installed; try again a little later.
+
 Transcribing or the speech model download fails
     Check your internet connection and try again. If your network blocks
     it, download whisper-bin-x64.zip from
@@ -403,4 +492,5 @@ app\Ui.cs               the window's look: rounded buttons, progress bars, tabs
 app\icon.ico            the icon
 app\ffmpeg\             appears after the one-time setup
 app\yt-dlp\             appears the first time you download, if needed
-app\whisper\            appears the first time you transcribe
+app\whisper\            appears the first time you transcribe (the
+                        graphics-card version goes in app\whisper\gpu)
