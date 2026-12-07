@@ -1,0 +1,406 @@
+VIDEO SPLITTER
+==============
+
+Cuts up a large video without re-encoding anything. Resolution, aspect
+ratio, bitrate and colour come through exactly as they were, and the audio
+is copied bit-for-bit. A 15 GB file takes minutes, because it is a copy,
+not a conversion.
+
+Four tabs along the top, and the video you are working on is passed
+along between them:
+
+  1 Download       a YouTube video, plus its views, chat replay, captions
+                   and comments
+  2 Split          even pieces, or clips cut out at the times you list
+  3 Transcribe     speech to text, free, on this PC (whisper.cpp)
+  4 Best moments   finds the highlights from the sound, the chat, the
+                   "most replayed" graph and the transcript - then cuts
+                   the ones you tick
+
+Everything runs on your own PC. No accounts, no API keys, nothing paid.
+
+
+HOW TO USE IT
+-------------
+1. Double-click "Video Splitter.bat".
+   (You can also drag a video file straight onto that same .bat - it
+   opens in the Split tab.)
+
+2. The first time only, it offers to download the video engine it needs.
+   Click the button and wait a minute. The download is about 40 MB and
+   unpacks to roughly 190 MB inside this app's own folder - nothing is
+   installed on your PC, nothing is added to your Start menu, and
+   deleting the folder removes every trace of it.
+
+3. Pick a tab. A typical run goes left to right: download a stream,
+   transcribe it, find its best moments, cut them. Each tab also works on
+   its own with any video you drag onto it.
+
+The window is resizable. Drag it taller and the lists grow with it.
+Your settings (folders, weights, model, counts) are remembered between
+sessions, in %APPDATA%\VideoSplitter along with your ratings.
+
+
+SPLIT TAB
+---------
+Drag your video onto the box, or click it to browse. Check where it will
+save, or click "Change..." to pick a folder in the usual Explorer window.
+Every run goes into a NEW folder inside the one you pick, named after the
+first 20 characters of the video - so "I Am Not Responsible For Any Slurs
+Today.mp4" saves into ...\I Am Not Responsible\. Until you pick, it uses
+the video's folder.
+
+Then pick one of its two inner tabs, Even pieces or Timestamp clips, and
+choose what to save from the "Save" list beside Step 3:
+
+  Video                         MP4 files
+  Video + separate audio file   each MP4 also gets a matching audio file
+  Audio only                    just the sound, no picture
+
+
+SPLIT - EVEN PIECES
+-------------------
+Set a number and go. You get MyVideo_part01.mp4 through _part10.mp4, plus
+a summary of each piece's length and size so you can see they add up.
+
+Every piece runs straight into the next, so nothing is left out.
+
+
+SPLIT - TIMESTAMP CLIPS
+-----------------------
+Type a start time, an end time and, if you like, a name into the three
+boxes at the top, then press Enter (or "Add clip"). The clip joins the
+list underneath and the boxes clear, ready for the next one. You get one
+file per clip: MyVideo_clip01_Opening.mp4, MyVideo_clip02.mp4, and so on,
+numbered in the order they are listed.
+
+To change a clip, double-click it (or select it and click "Edit"). It goes
+back into the boxes; fix it and press Enter. Esc cancels the change.
+
+Times can be written any of these ways:
+
+    1:30            a minute and a half
+    12:05           twelve minutes five
+    1:02:45         an hour, two minutes, forty-five
+    1:02:45.5       and a half second more
+    90              ninety seconds
+
+Getting a long list in
+    The "Paste list" button, or Ctrl+V, takes whatever is on your
+    clipboard. Three columns pasted straight out of Excel work (Start,
+    End, Name - a header row is ignored), and so do plain lines like:
+
+        0:10 - 0:25 Opening remarks
+        1:30 to 2:45
+        00:10:00 00:12:30 Closing
+
+    Anything it can't read is skipped, and it tells you how many.
+
+A time it can't read is caught before it reaches the list, with a red
+note under the boxes saying what is wrong. The line at the bottom keeps
+count - "12 clips, 41:20 in total" - and the blue button stays greyed out
+until every clip is good.
+
+"Remove" deletes the clips you have selected (the Delete key does too).
+"Clear all" empties the list. Cancelling part way through keeps the clips that already finished.
+
+
+DOWNLOAD TAB
+------------
+Paste a YouTube link (one already on your clipboard is filled in for
+you), choose where to save it, and click Download. It saves the video as
+an MP4 that plays everywhere (H.264 picture, AAC sound - the same as
+"yt-dlp -t mp4").
+
+When it finishes, the tab shows where the video, the stats summary and
+the minute-by-minute spreadsheet went, with an "Open folder" button, and
+three buttons that carry the video straight on: Split this video,
+Transcribe it, Find best moments.
+
+ONE-CLICK RUNS. Tick "Then transcribe it" and/or "Then find and cut the
+best moments" before downloading, and the app carries on by itself after
+the download - transcribe, find the moments, cut them - using the
+settings on those tabs. "Run on videos already on this PC..." does the
+same for videos you pick (several at once is fine; they run one after
+another). Start it and walk away: problems are written to the run's log,
+shown on the Download tab at the end, instead of stopping at a message.
+"Stop the run" cancels the step under way and starts nothing more.
+
+It uses yt-dlp, the free tool that fetches YouTube videos. If you already
+have yt-dlp.exe in a "yt-dlp" folder inside Videos, it uses that one;
+otherwise it downloads it (about 18 MB) into the app's own folder, once.
+
+"Also save the stream data" (on by default) then fetches everything else
+YouTube has on the video, saved beside it with the same name:
+
+    .info.json          views, likes, comment count, chapters, the
+                        "most replayed" graph, and the top 2,000 comments
+    .live_chat.json     the full chat replay (live streams only)
+    .en.vtt             captions - a ready-made transcript with timestamps
+    .description        the video description
+    .webp / .jpg        the thumbnail
+
+and makes two files from them:
+
+    - stream stats.txt  a readable summary: the stats, chapters, the most
+                        replayed moments, the busiest / funniest / most
+                        hyped minutes in chat, minutes where chat asked
+                        for a clip, and times mentioned in top comments
+    - minute stats.csv  one row per minute of the video, for Excel
+
+Not every video has everything: the most-replayed graph needs enough
+views, and only videos that were streamed live have a chat replay. Saving
+a long stream's chat can take several minutes; Cancel at that point keeps
+the video and whatever data was saved.
+
+When you split a video that has these files beside it, they are copied
+into the output folder too, so the pieces and the data stay together.
+
+Only download videos you have the right to use.
+
+
+TRANSCRIBE TAB
+--------------
+Turns speech into text with whisper.cpp - free, and it runs on your own
+processor, so nothing is uploaded anywhere. Drag on a video, or one or
+more audio files (the .m4a files the Split tab makes work well), and
+pick how careful it should be:
+
+  Fast        base.en     148 MB model   quickest, misses more words
+  Balanced    small.en    488 MB model   the default - a good trade-off
+  Accurate    medium.en   1.5 GB model   best, and about three times slower
+
+The first time, it asks before downloading the engine (about 8 MB) and
+the model you picked, into app\whisper\. Each model is downloaded once.
+The tab shows a rough time for your file: Balanced takes about 1-2 hours
+for 6 hours of sound on a typical laptop, using every processor thread.
+Cancel stops it at any point.
+
+You get three files beside the video or audio file:
+
+    .transcript.txt     [1:23:45] what was said - easy to read or search
+    .transcript.srt     subtitles, for any video player
+    .transcript.json    the same, for the Best moments tab
+
+If the video came from the Download tab with its captions, a button
+"Use YouTube captions instead (instant)" turns those into the same three
+files in a second. YouTube's automatic captions are decent but have no
+punctuation and no [laughter] tags; Whisper does better.
+
+
+BEST MOMENTS TAB
+----------------
+Finds a video's highlights from signals alone - nothing is judged by AI -
+and cuts them out without re-encoding, the same way as Timestamp clips.
+
+  Moments          how many to find (5 by default, up to 100)
+  Seconds before   lead-up kept before each moment (20 by default)
+  Seconds after    kept after it (10 by default)
+  Weights          how much each signal counts, 0-100. A signal this
+                   video doesn't have is greyed out.
+  Save to          a new folder "<first 20 characters> - best moments"
+                   beside the video, unless you pick another
+  Save as          Video (MP4), Audio, or Both
+
+The signals:
+
+  Hype            the voice suddenly louder than the few minutes around
+                  it (the game sound is constant, so it is the jump that
+                  counts), and brighter / more agitated
+  Laughter        a "ha-ha-ha" rhythm in the loudness, 4-7 bursts a
+                  second. A rule of thumb, not a laughter detector.
+  Chat            chat replay: how busy, laughing (lol, KEKW, crying
+                  emoji...), hype (W, Pog, no way...) and "clip it" -
+                  shifted 7 seconds earlier, because people type after
+                  the moment
+  Most-replayed   YouTube's most-replayed graph, plus times people wrote
+                  in the top comments, weighted by likes
+  Transcript      [laughter] tags, "let's go", "no way", "oh my god",
+                  shouting, and sudden bursts of fast talking
+
+Two rules sit on top of the signals. With a transcript, the laugh rhythm
+only counts where few words are being said, so fast talking ("yep, yep,
+yep") isn't mistaken for laughing. And unless you untick "Score down
+menus...", stretches where the picture hardly changes for 24 seconds or
+more - menus, the lobby, champion select, loading screens - are scored
+down. A grey death screen never counts as a menu. The picture is checked in the same pass as the sound, one frame
+every few seconds, so it costs almost nothing extra.
+
+Don't cut mid-sentence (on by default): with a transcript, each clip's
+start moves back to the start of the sentence it would cut into, and its
+end on to the end of one - by 6 seconds at most.
+
+SEARCH THE TRANSCRIPT. Type words or phrases into "or find words" (commas
+between several, e.g.  no way, pentakill, oh my god) and press Search
+transcript: every place they are said is listed, in time order, padded
+and merged the same way, ready to cut.
+
+THE LIST. Click a moment, then:
+  Play                 plays it in your video player (or double-click it)
+  << Start / Start >>  starts it 5 seconds earlier / later
+  << End / End >>      ends it 5 seconds earlier / later
+  Good / Bad           rates it
+
+TUNING THE WEIGHTS. Ratings are kept per streamer (the channel name from
+the download). Once you have rated at least 3 good and 3 bad moments,
+"Tune from my ratings" sets each weight by how much stronger its signal
+was on your good moments than on your bad ones - simple arithmetic, not
+AI. The tuned weights are saved and used automatically the next time you
+load a video from that streamer.
+
+Everything here is rules, not AI. A good way to work: transcribe first,
+find 20-30 moments, cut them, then give the folder (with "best moments.txt")
+to Claude to pick the best few.
+
+Click Find Moments. The first time it listens to the whole soundtrack and
+reads the chat - a few minutes for a six-hour stream. After that, changing
+the weights and clicking again is instant. You get a ranked list with each
+moment's time, length, score and why it was picked. Untick any you don't
+want (double-click one to preview it), then click Cut Selected.
+
+Moments less than 15 seconds apart count as one moment and come out as one
+longer clip, and clips whose padding would overlap are joined too, so no
+footage appears twice. Every clip, padding included, is between 30 seconds
+and 2 minutes long: a short one is widened on both sides, and a merged
+moment stops growing once it would pass 2 minutes. Files are named by rank and start time:
+
+    MyVideo_moment01_1h23m45s.mp4      (#1 is the best)
+    MyVideo_moment01_1h23m45s.m4a      with Audio or Both
+
+The folder also gets "best moments.txt" and "best moments.csv": every
+moment's times, score, reason and signal values - and, if there is a
+transcript, what was said during it. Transcribe first and the .txt is
+enough for someone (or Claude) to judge which moments are really the
+funniest without watching them.
+
+
+SAVING AUDIO
+------------
+The "Save" list beside Step 3 works on both tabs.
+
+Audio is copied out exactly as it sits in the video - no conversion, no
+quality lost. Most videos carry AAC sound, which is saved as .m4a and plays
+in anything (Windows Media Player, iTunes, phones, PowerPoint, transcription
+sites). The details under Step 1 name your video's audio; if it is something
+unusual, the file comes out as .mp3, .wav, .flac, .opus or .mka to match.
+
+  Video + separate audio file
+      MyVideo_part03.mp4 gets MyVideo_part03.m4a beside it, and
+      MyVideo_clip02_Opening.mp4 gets MyVideo_clip02_Opening.m4a. Each
+      audio file is the sound of its own video file, so they line up.
+
+  Audio only
+      Even pieces come out dead even, because sound can be cut anywhere -
+      the keyframe rule below only applies to pictures. Clips start
+      exactly on the time you typed, with no hidden lead-in.
+
+Only the first soundtrack is saved. A video with more than one (say, two
+languages) keeps them all in its MP4s, but the audio files get the first.
+A video with no sound at all leaves the list set to Video.
+
+
+ABOUT THE HIDDEN LEAD-IN
+------------------------
+This is the one quirk worth understanding, and it only affects video
+clips - Timestamp clips and Best moments.
+
+Video is not stored as a series of complete pictures. Every few seconds
+there is one full picture - a keyframe - and every frame in between is
+stored only as the difference from the frame before. A copy can only
+begin at a keyframe, because anywhere else there is no complete picture
+to build from.
+
+So when you ask for a clip starting at 12:30 and the nearest keyframe is
+at 12:26, the app copies from 12:26 and writes a marker into the file
+saying "start playing at 12:30". In practice:
+
+  - Normal players honour that marker. Windows Films & TV, VLC,
+    QuickTime, PowerPoint, YouTube and anything you'd upload to will show
+    exactly the range you asked for, to within one frame.
+
+  - Some older tools and a few video editors ignore it, and would show
+    those extra few seconds at the front.
+
+The results list tells you how much is hidden in each clip ("+1.4s
+lead-in"), and the file details under Step 1 tell you your video's
+keyframe spacing, which is the most any clip can carry.
+
+If a clip has to be exactly right in a tool that ignores the marker, the
+alternative is re-encoding it, which is slow and costs a little quality.
+The app doesn't do that - ask and it can be added.
+
+
+THINGS WORTH KNOWING
+--------------------
+Disk space. The output is about as big as the part of the video you are
+keeping, so you need that much free. The app checks first and warns you
+if the drive is tight.
+
+Speed depends on your disk, not your processor. Saving to a different
+drive than the source is the single easiest way to make it faster -
+often close to twice as fast on a spinning hard drive.
+
+Nothing of yours gets overwritten. Output files are named after the
+source with _partNN, _clipNN or _momentNN added, and only files matching that exact
+pattern are ever cleared away. A file of your own that happens to sit in
+the same folder is left alone.
+
+What goes into the MP4s. The picture, every soundtrack, and subtitles if
+they are already in MP4's own format. Phone and camera timecode tracks,
+and the text subtitles MKV files often carry, can't live inside an MP4,
+so they are left behind rather than stopping the cut.
+
+
+KEEP THE FOLDER TOGETHER
+------------------------
+"Video Splitter.bat" and the "app" folder have to stay side by side.
+Move the whole folder wherever you like - Desktop, Documents, a USB
+stick - just move it as one piece. You can right-click the .bat and
+choose "Pin to Start" or "Create shortcut" if you want it handier.
+
+
+IF SOMETHING GOES WRONG
+-----------------------
+Nothing happens when I double-click it
+    Windows may have flagged the files as coming from the internet.
+    Right-click "Video Splitter.bat", choose Properties, and if you see
+    an "Unblock" checkbox at the bottom, tick it and click OK. Do the
+    same for the files inside the "app" folder.
+
+The download fails
+    Check your internet connection and click the button again. If your
+    network blocks it, you can install FFmpeg yourself and drop
+    ffmpeg.exe and ffprobe.exe into: app\ffmpeg\bin
+
+Transcribing or the speech model download fails
+    Check your internet connection and try again. If your network blocks
+    it, download whisper-bin-x64.zip from
+    github.com/ggml-org/whisper.cpp/releases and unzip it into
+    app\whisper\bin, and put the model (for example ggml-small.en.bin
+    from huggingface.co/ggerganov/whisper.cpp) into app\whisper\models.
+
+A clip or piece says it failed
+    Don't delete the original. The message box repeats what the video
+    engine said, which usually points at a damaged patch in the source
+    at that timestamp.
+
+The pieces are very uneven
+    The source has very few keyframes. This is the one case the app
+    can't fix without re-encoding.
+
+
+WHAT'S IN THIS FOLDER
+---------------------
+Video Splitter.bat      the thing you double-click
+Read Me.txt             this file
+app\VideoSplitter.ps1   the window
+app\Engine.ps1          all the video work
+app\YouTube.ps1         downloading from YouTube, and the stream stats
+app\Whisper.ps1         transcribing
+app\Moments.ps1         finding the best moments
+app\Moments.cs          the number crunching for that (compiled on use)
+app\Ui.cs               the window's look: rounded buttons, progress bars, tabs
+app\icon.ico            the icon
+app\ffmpeg\             appears after the one-time setup
+app\yt-dlp\             appears the first time you download, if needed
+app\whisper\            appears the first time you transcribe
