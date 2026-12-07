@@ -28,7 +28,11 @@ $script:WhisperGpuZipName = 'whisper-bin-win-cuda-12.4.0-x64.zip'
 $script:WhisperGpuSizeMB = 653
 $script:WhisperReleasesApi = 'https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=20'
 $script:WhisperReleaseBase = 'https://github.com/ggml-org/whisper.cpp/releases/download/'
-$script:WhisperFallbackTags = @('b5454', 'v1.9.2')
+# Published SHA-256 digests from the b5454 release assets, used if discovery fails.
+$script:WhisperFallbackDigests = @{
+    'whisper-bin-x64.zip' = '6ba69e3482d7826214f90a6a9c84ca07782aec1e1d0c6a7c30c994fd5d816ccb'
+    'whisper-bin-win-cuda-12.4.0-x64.zip' = 'afef0b881c500958921c3f5523b50e59ee2ec9b6f5cbd25b324c51ed308a957a'
+}
 $script:WhisperModelBase = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/'
 $script:WhisperModelApi = 'https://huggingface.co/api/models/ggerganov/whisper.cpp/tree/main'
 
@@ -127,7 +131,7 @@ function Save-WebFile {
     <#  Downloads $Url to $Target through a .part file. $OnProgress is called
         as { param($sofar, $length) } at most every 512 KB; $ShouldStop is
         asked { } the same often and returning $true abandons the download.
-        With -Sha256 the finished file must match it. Returns $true when
+        The finished file must match the published SHA-256 digest. Returns $true when
         finished, $false when stopped. Throws on failure.  #>
     param(
         [Parameter(Mandatory = $true)][string]$Url,
@@ -142,7 +146,8 @@ function Save-WebFile {
             [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     } catch { }
 
-    $tmp = $Target + '.part'
+    if (-not $Sha256) { throw ('Could not obtain the published SHA-256 checksum for {0}. Try again later.' -f $What) }
+    $tmp = $Target + '.' + [Guid]::NewGuid().ToString('N') + '.part'
     $client = $null; $response = $null; $out = $null
     $stopped = $false
     try {
@@ -169,6 +174,10 @@ function Save-WebFile {
         if (-not $stopped -and $length -gt 0 -and $sofar -lt $length) {
             throw ('The download stopped early ({0} of {1}).' -f (Format-Size $sofar), (Format-Size $length))
         }
+    } catch {
+        if ($out) { $out.Dispose(); $out = $null }
+        [IO.File]::Delete($tmp)
+        throw
     } finally {
         if ($out) { $out.Dispose() }
         if ($response) { $response.Dispose() }
@@ -184,8 +193,10 @@ function Save-WebFile {
         Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
         throw
     }
-    if (Test-Path -LiteralPath $Target) { Remove-Item -LiteralPath $Target -Force -ErrorAction SilentlyContinue }
-    Move-Item -LiteralPath $tmp -Destination $Target -Force
+    try {
+        if ([IO.File]::Exists($Target)) { [IO.File]::Replace($tmp, $Target, [NullString]::Value) }
+        else { [IO.File]::Move($tmp, $Target) }
+    } finally { [IO.File]::Delete($tmp) }
     return $true
 }
 
@@ -193,7 +204,7 @@ function Get-WhisperZipUrls {
     <#  Where to get one of whisper.cpp's Windows builds ($Name), newest
         first, each as @{ Url; Sha256 }: from GitHub's release list when it
         answers (with the checksum GitHub publishes for each file), then the
-        known fallbacks (no checksum to hand).  #>
+        pinned fallback release.  #>
     param([string]$Name = $script:WhisperZipName)
     $urls = @()
     try {
@@ -208,18 +219,20 @@ function Get-WhisperZipUrls {
                 if (Get-D $rel 'draft' $false) { continue }
                 foreach ($a in @(Get-D $rel 'assets' @())) {
                     if ([string](Get-D $a 'name' '') -eq $Name) {
+                        $digest = Find-Sha256 ([string](Get-D $a 'digest' ''))
+                        if (-not $digest) { continue }
                         $urls += [PSCustomObject]@{
                             Url = [string](Get-D $a 'browser_download_url' '')
-                            Sha256 = (Find-Sha256 ([string](Get-D $a 'digest' ''))) }
+                            Sha256 = $digest }
                     }
                 }
                 if ($urls.Count -gt 0) { break }
             }
         }
     } catch { }
-    foreach ($tag in $script:WhisperFallbackTags) {
-        $u = $script:WhisperReleaseBase + $tag + '/' + $Name
-        if (@($urls | Where-Object { $_.Url -eq $u }).Count -eq 0) { $urls += [PSCustomObject]@{ Url = $u; Sha256 = '' } }
+    $u = $script:WhisperReleaseBase + 'b5454/' + $Name
+    if ($script:WhisperFallbackDigests.ContainsKey($Name) -and $u -notin $urls.Url) {
+        $urls += [PSCustomObject]@{ Url = $u; Sha256 = $script:WhisperFallbackDigests[$Name] }
     }
     return @($urls | Where-Object { $_.Url })
 }
@@ -377,13 +390,10 @@ function Get-TranscribeEstimate {
 
 function Get-TranscriptPaths {
     param([Parameter(Mandatory = $true)][string]$MediaPath)
-    $dir = Split-Path -Parent $MediaPath
-    $stem = [System.IO.Path]::GetFileNameWithoutExtension($MediaPath)
-    $base = Join-Path $dir $stem
     return [PSCustomObject]@{
-        Srt  = $base + '.transcript.srt'
-        Txt  = $base + '.transcript.txt'
-        Json = $base + '.transcript.json'
+        Srt  = $MediaPath + '.transcript.srt'
+        Txt  = $MediaPath + '.transcript.txt'
+        Json = $MediaPath + '.transcript.json'
     }
 }
 
@@ -416,14 +426,14 @@ function ConvertFrom-VttTime {
 
 function ConvertFrom-Vtt {
     <#  Reads a .vtt caption file into segments. YouTube's automatic captions
-        repeat each line in the next cue while new words scroll in, so a line
-        is only kept the first time it appears.  #>
+        can carry the previous cue's last lines forward as new words appear.  #>
     param([Parameter(Mandatory = $true)][string]$Path)
     $segs = New-Object System.Collections.Generic.List[object]
     $lines = [System.IO.File]::ReadAllLines($Path, [System.Text.Encoding]::UTF8)
     $cueRx = New-Object regex '^\s*(\S+)\s+-->\s+(\S+)'
     $tagRx = New-Object regex '<[^>]*>'
-    $last = ''; $last2 = ''
+    $previousLines = @()
+    $previousEnd = -1.0
     $i = 0
     $n = $lines.Length
     while ($i -lt $n) {
@@ -433,16 +443,34 @@ function ConvertFrom-Vtt {
         $st = ConvertFrom-VttTime $m.Groups[1].Value
         $en = ConvertFrom-VttTime $m.Groups[2].Value
         if ($null -eq $st -or $null -eq $en) { continue }
-        while ($i -lt $n -and $lines[$i].Trim() -ne '') {
+        $cueLines = @()
+        while ($i -lt $n -and $lines[$i].Length -gt 0) {
             $text = $tagRx.Replace($lines[$i], '')
             $text = [System.Net.WebUtility]::HtmlDecode($text).Trim()
             $i++
             if (-not $text) { continue }
-            if ($text -eq $last -or $text -eq $last2) { continue }
-            $segs.Add([PSCustomObject]@{ Start = [double]$st; End = [double]$en; Text = $text })
-            $last2 = $last
-            $last = $text
+            $cueLines += $text
         }
+        # YouTube also emits adjacent two-line cues separated by a brief
+        # one-line transition. Two ordinary consecutive single-line cues
+        # can be distinct utterances even when the words are identical.
+        $rollingBoundary = $st -eq $previousEnd -and
+            ($previousLines.Count -gt 1 -or $cueLines.Count -gt 1 -or ($en - $st) -lt 0.05)
+        $shared = 0
+        if ($st -lt $previousEnd -or $rollingBoundary) {
+            $shared = [Math]::Min($previousLines.Count, $cueLines.Count)
+            while ($shared -gt 0) {
+                $k = 0
+                while ($k -lt $shared -and $previousLines[$previousLines.Count - $shared + $k] -ceq $cueLines[$k]) { $k++ }
+                if ($k -eq $shared) { break }
+                $shared--
+            }
+        }
+        for ($k = $shared; $k -lt $cueLines.Count; $k++) {
+            $segs.Add([PSCustomObject]@{ Start = [double]$st; End = [double]$en; Text = $cueLines[$k] })
+        }
+        $previousLines = $cueLines
+        $previousEnd = $en
     }
     # A cue's end often overlaps the next line's start; trim so they follow on.
     for ($k = 0; $k -lt $segs.Count - 1; $k++) {
@@ -503,31 +531,62 @@ function Write-TranscriptFiles {
     $ser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
     $ser.MaxJsonLength = [int]::MaxValue
 
-    [System.IO.File]::WriteAllText($paths.Srt, $srt.ToString(), $bom)
-    [System.IO.File]::WriteAllText($paths.Txt, $txt.ToString(), $bom)
-    [System.IO.File]::WriteAllText($paths.Json, $ser.Serialize($root), $noBom)
+    $media = Get-Item -LiteralPath $MediaPath -ErrorAction Stop
+    $root['mediaBytes'] = $media.Length
+    $root['mediaModifiedUtc'] = $media.LastWriteTimeUtc.Ticks
+    # Only one writer can publish this media file's transcript at a time.
+    $lock = [IO.FileStream]::new(($paths.Json + '.lock'), 'OpenOrCreate', 'ReadWrite', 'None', 4096, 'DeleteOnClose')
+    try {
+        [IO.File]::WriteAllText($paths.Srt, $srt.ToString(), $bom)
+        [IO.File]::WriteAllText($paths.Txt, $txt.ToString(), $bom)
+        $root['srtSha256'] = (Get-FileHash -LiteralPath $paths.Srt).Hash
+        $root['txtSha256'] = (Get-FileHash -LiteralPath $paths.Txt).Hash
+        [IO.File]::WriteAllText($paths.Json, $ser.Serialize($root), $noBom)
+    } finally { $lock.Dispose() }
     return $paths
+}
+
+function Read-SavedTranscript {
+    param([string]$MediaPath, [switch]$RequireOutputs)
+    $mediaName = [IO.Path]::GetFileName($MediaPath)
+    $legacyBase = [IO.Path]::Combine([IO.Path]::GetDirectoryName($MediaPath), [IO.Path]::GetFileNameWithoutExtension($MediaPath))
+    foreach ($base in @($MediaPath, $legacyBase)) {
+        $paths = Get-TranscriptPaths $base
+        if (-not [IO.File]::Exists($paths.Json)) { continue }
+        try {
+            $data = Read-JsonFile $paths.Json
+            if ((Get-D $data 'media' '') -ine $mediaName -or $data['segments'] -isnot [array]) { continue }
+            if ($data.ContainsKey('mediaBytes')) {
+                $media = Get-Item -LiteralPath $MediaPath -ErrorAction Stop
+                if ($data['mediaBytes'] -ne $media.Length -or $data['mediaModifiedUtc'] -ne $media.LastWriteTimeUtc.Ticks) { continue }
+            }
+            if ($RequireOutputs) {
+                if (-not [IO.File]::Exists($paths.Txt) -or -not [IO.File]::Exists($paths.Srt)) { continue }
+                if ($data.ContainsKey('txtSha256') -and ((Get-FileHash -LiteralPath $paths.Txt).Hash -ne $data['txtSha256'] -or
+                    (Get-FileHash -LiteralPath $paths.Srt).Hash -ne $data['srtSha256'])) { continue }
+            }
+            $segs = New-Object System.Collections.Generic.List[object]
+            foreach ($s in $data['segments']) {
+                if ($null -eq $s -or $null -eq $s['start'] -or $null -eq $s['end'] -or
+                    [string]::IsNullOrWhiteSpace($s['text'])) { throw 'Incomplete transcript segment' }
+                $start = [double]$s['start']
+                $end = [double]$s['end']
+                if ($start -lt 0 -or $end -lt $start -or [double]::IsNaN($start + $end) -or
+                    [double]::IsInfinity($start + $end)) { throw 'Invalid transcript times' }
+                $segs.Add([PSCustomObject]@{ Start = $start; End = $end; Text = [string]$s['text'] })
+            }
+            return [PSCustomObject]@{ Segments = $segs; Source = ('transcript (' + (Get-D $data 'source' 'whisper') + ')') }
+        } catch { continue }
+    }
+    return $null
 }
 
 function Read-Transcript {
     <#  Segments for a video: its .transcript.json if there is one, else its
         YouTube captions. Returns @{ Segments; Source } or $null.  #>
     param([Parameter(Mandatory = $true)][string]$MediaPath)
-    $paths = Get-TranscriptPaths $MediaPath
-    if (Test-Path -LiteralPath $paths.Json -PathType Leaf) {
-        try {
-            $data = Read-JsonFile $paths.Json
-            $segs = New-Object System.Collections.Generic.List[object]
-            foreach ($s in @(Get-D $data 'segments' @())) {
-                $segs.Add([PSCustomObject]@{
-                    Start = [double](Get-D $s 'start' 0); End = [double](Get-D $s 'end' 0)
-                    Text = [string](Get-D $s 'text' '') })
-            }
-            if ($segs.Count -gt 0) {
-                return [PSCustomObject]@{ Segments = $segs; Source = ('transcript (' + [string](Get-D $data 'source' 'whisper') + ')') }
-            }
-        } catch { }
-    }
+    $saved = Read-SavedTranscript $MediaPath
+    if ($saved -and $saved.Segments.Count) { return $saved }
     $vtt = Find-CaptionFile $MediaPath
     if ($vtt) {
         try {
@@ -540,7 +599,7 @@ function Read-Transcript {
 
 function Test-HasTranscript {
     param([Parameter(Mandatory = $true)][string]$MediaPath)
-    if (Test-Path -LiteralPath (Get-TranscriptPaths $MediaPath).Json -PathType Leaf) { return $true }
+    if (Read-SavedTranscript $MediaPath) { return $true }
     return ($null -ne (Find-CaptionFile $MediaPath))
 }
 

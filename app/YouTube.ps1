@@ -218,6 +218,7 @@ function Start-YtDlp {
 
     if ($Phase -eq 'video') {
         $argList += @(
+            '--print', 'after_move:VS-FINAL:%(filepath)s', '--no-simulate', '--progress',
             '--merge-output-format', 'mp4',
             '--remux-video', 'mp4',
             '-S', 'vcodec:h264,lang,quality,res,fps,hdr:12,acodec:aac'
@@ -252,6 +253,7 @@ function Start-YtDlp {
     return [PSCustomObject]@{
         Process    = $proc
         Phase      = $Phase
+        FinalPath  = ''
         Url        = $Url
         OutDir     = $OutDir
         StartedAt  = [DateTime]::UtcNow
@@ -272,6 +274,10 @@ function Update-YtDlpState {
 
     $text = $Line.Trim()
     if (-not $text) { return }
+    if ($text.StartsWith('VS-FINAL:', [StringComparison]::Ordinal)) {
+        $Job.FinalPath = $text.Substring(9)
+        return
+    }
     [void]$Job.Tail.Add($text)
     while ($Job.Tail.Count -gt 30) { $Job.Tail.RemoveAt(0) }
 
@@ -393,25 +399,21 @@ function Stop-YtDlp {
 }
 
 function Find-DownloadedVideo {
-    <#  The finished MP4. Matched by the video id in its name when the link
-        has one, otherwise the newest MP4 written since the download began.  #>
-    param(
-        [Parameter(Mandatory = $true)][string]$OutDir,
-        [string]$Url = '',
-        [DateTime]$SinceUtc = [DateTime]::MinValue
-    )
-    $files = @(Get-ChildItem -LiteralPath $OutDir -Filter '*.mp4' -ErrorAction SilentlyContinue |
-        Where-Object { -not $_.PSIsContainer -and $_.Name -notmatch '\.f\d+\.mp4$' -and $_.Length -gt 0 })
+    param([string]$OutDir, [string]$Url, [string]$ReportedPath = '')
     $id = Get-YouTubeId $Url
-    if ($id) {
-        $tag = '[' + $id + '].mp4'
-        $hit = @($files | Where-Object { $_.Name.EndsWith($tag, [StringComparison]::OrdinalIgnoreCase) } |
-            Sort-Object LastWriteTimeUtc -Descending)
-        if ($hit.Count -gt 0) { return $hit[0].FullName }
+    $tag = '[' + $id + '].mp4'
+    if ($ReportedPath) {
+        if (-not [IO.Path]::IsPathRooted($ReportedPath)) { $ReportedPath = Join-Path $OutDir $ReportedPath }
+        $f = Get-Item -LiteralPath $ReportedPath -ErrorAction SilentlyContinue
+        if ($f -is [IO.FileInfo] -and $f.Length -gt 0 -and $f.Extension -ieq '.mp4' -and
+            $f.DirectoryName.TrimEnd('\') -ieq [IO.Path]::GetFullPath($OutDir).TrimEnd('\') -and
+            (-not $id -or $f.Name.EndsWith($tag, [StringComparison]::Ordinal))) { return $f.FullName }
     }
-    $recent = @($files | Where-Object { $_.LastWriteTimeUtc -ge $SinceUtc.AddMinutes(-1) } |
-        Sort-Object LastWriteTimeUtc -Descending)
-    if ($recent.Count -gt 0) { return $recent[0].FullName }
+    if ($id) {
+        $hit = @(Get-ChildItem -LiteralPath $OutDir -Filter '*.mp4' -File |
+            Where-Object { $_.Length -gt 0 -and $_.Name.EndsWith($tag, [StringComparison]::Ordinal) })
+        if ($hit.Count -eq 1) { return $hit[0].FullName }
+    }
     return $null
 }
 

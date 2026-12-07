@@ -421,6 +421,36 @@ function Get-PieceFiles {
     return @($hits | Sort-Object Name)
 }
 
+function New-ExportStagingDirectory {
+    param([string]$Parent)
+    $path = Join-Path $Parent ('.vsplit-' + [Guid]::NewGuid().ToString('N'))
+    return (New-Item -ItemType Directory -Path $path -ErrorAction Stop).FullName
+}
+
+function Publish-Export {
+    <# Move a file or directory on the same volume. Move is exclusive even
+       when two windows try to publish the same name at the same instant. #>
+    param([string]$Source, [string]$Destination, [switch]$Directory)
+    $parent = Split-Path -Parent $Destination
+    $name = [IO.Path]::GetFileName($Destination)
+    $ext = ''
+    if (-not $Directory) {
+        $ext = [IO.Path]::GetExtension($name)
+        $name = [IO.Path]::GetFileNameWithoutExtension($name)
+    }
+    $candidate = $Destination
+    for ($n = 2; ; $n++) {
+        try {
+            if ($Directory) { [IO.Directory]::Move($Source, $candidate) }
+            else { [IO.File]::Move($Source, $candidate) }
+            return $candidate
+        } catch [IO.IOException] {
+            if (-not (Test-Path -LiteralPath $candidate) -or -not (Test-Path -LiteralPath $Source)) { throw }
+        }
+        $candidate = Join-Path $parent ('{0} ({1}){2}' -f $name, $n, $ext)
+    }
+}
+
 function New-SplitProcess {
     <#  Starts ffmpeg and returns immediately; the caller polls
         Read-SplitProgress against the returned job.
@@ -451,7 +481,8 @@ function New-SplitProcess {
     $kind = 'video'
     if ($Output -eq 'audio') { $ext = $Info.AudioExt; $kind = 'audio' }
 
-    New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+    $parent = Split-Path -Parent ([IO.Path]::GetFullPath($OutDir))
+    [void][IO.Directory]::CreateDirectory($parent)
     New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 
     # A run that was killed leaves its progress file behind; sweep old ones.
@@ -464,16 +495,6 @@ function New-SplitProcess {
         throw "The video engine has gone missing. Close the app and open it again to reinstall it."
     }
 
-    # Prove the folder is writable now, rather than discovering it isn't
-    # after the previous run's pieces have been cleared away.
-    $probe = Join-Path $OutDir ('.write_test_' + [Guid]::NewGuid().ToString('N'))
-    try {
-        [System.IO.File]::WriteAllText($probe, 'x')
-        Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
-    } catch {
-        throw "That folder can't be written to. Pick a different one:`r`n$OutDir"
-    }
-
     $stem = Get-OutputStem $Info.Stem
     # ffmpeg's segment muxer reads '%' in the output name as a format
     # specifier, so a file called "50% off promo.mp4" would make it refuse to
@@ -481,23 +502,6 @@ function New-SplitProcess {
     # The pattern is only the file name - ffmpeg runs inside $OutDir - because
     # the folder is named after the video too, and may hold a '%' of its own.
     $pattern = $stem.Replace('%', '%%') + '_part%02d.' + $ext
-
-    # A previous run may have left more pieces than this one will write (say
-    # 20 before, 10 now). Those extras would be counted during verification,
-    # so note them for removal - but don't delete anything yet, because if
-    # ffmpeg fails to start we must not have destroyed the old output for
-    # nothing. Files this run is about to overwrite are left off the list.
-    # Only the file types this run writes are touched.
-    $willWrite = @{}
-    $stale = @()
-    foreach ($e in (Get-OutputExts -Info $Info -Output $Output)) {
-        for ($i = 1; $i -le $Pieces; $i++) {
-            $willWrite[('{0}_part{1:00}.{2}' -f $stem, $i, $e)] = $true
-        }
-        $stale += @(Get-PieceFiles -OutDir $OutDir -Stem $stem -Ext $e |
-            Where-Object { -not $willWrite.ContainsKey($_.Name) } |
-            ForEach-Object { $_.FullName })
-    }
 
     $cuts = @()
     for ($i = 1; $i -lt $Pieces; $i++) {
@@ -528,15 +532,10 @@ function New-SplitProcess {
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardError = $true
-    $psi.WorkingDirectory = $OutDir
-
-    $proc = [System.Diagnostics.Process]::Start($psi)
-
-    # ffmpeg is definitely running now, so it is safe to clear the leftovers
-    # noted above.
-    foreach ($old in $stale) {
-        Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
-    }
+    $stage = New-ExportStagingDirectory $parent
+    $psi.WorkingDirectory = $stage
+    try { $proc = [System.Diagnostics.Process]::Start($psi) }
+    catch { [IO.Directory]::Delete($stage); throw }
 
     # Drain stderr on a background task so a chatty ffmpeg can never fill the
     # pipe buffer and wedge itself.
@@ -546,7 +545,9 @@ function New-SplitProcess {
         Process      = $proc
         ErrorTask    = $errTask
         ProgressFile = $progressFile
-        OutDir       = $OutDir
+        OutDir       = $stage
+        Destination  = $OutDir
+        StagingDir   = $stage
         Stem         = $stem
         Pieces       = $Pieces
         Duration     = $Info.Duration
@@ -614,20 +615,18 @@ function Stop-SplitJob {
     param([Parameter(Mandatory = $true)]$Job, [switch]$CleanUp)
     try { if (-not $Job.Process.HasExited) { $Job.Process.Kill() } } catch { }
     try { $Job.Process.WaitForExit(5000) | Out-Null } catch { }
-    if ($CleanUp) {
-        $exts = @($Job.Ext)
-        if ($Job.Output -eq 'both') { $exts += $Job.AudioExt }
-        foreach ($e in $exts) {
-            Get-PieceFiles -OutDir $Job.OutDir -Stem $Job.Stem -After $Job.StartedAt.AddSeconds(-5) -Ext $e |
-                Remove-Item -Force -ErrorAction SilentlyContinue
-        }
-    }
     Remove-SplitJob -Job $Job
 }
 
 function Remove-SplitJob {
-    <#  Releases the process handle and deletes the temp progress file.  #>
     param([Parameter(Mandatory = $true)]$Job)
+    if ($Job.StagingDir -and (Test-Path -LiteralPath $Job.StagingDir)) {
+        foreach ($ext in @($Job.Ext, $Job.AudioExt) | Select-Object -Unique) {
+            Get-PieceFiles -OutDir $Job.StagingDir -Stem $Job.Stem -Ext $ext |
+                Remove-Item -Force -ErrorAction SilentlyContinue
+        }
+        try { [IO.Directory]::Delete($Job.StagingDir) } catch { }
+    }
     try { Remove-Item -LiteralPath $Job.ProgressFile -Force -ErrorAction SilentlyContinue } catch { }
     try { $Job.Process.Dispose() } catch { }
 }
@@ -784,7 +783,8 @@ function Get-WebText {
         $client = New-Object System.Net.WebClient
         $client.Headers.Add('User-Agent', 'VideoSplitter')
         $client.Encoding = [System.Text.Encoding]::UTF8
-        return [string]$client.DownloadString($Url)
+        try { return [string]$client.DownloadString($Url) }
+        catch [Net.WebException] { return [string]$client.DownloadString($Url) }
     } catch {
         return ''
     } finally {
@@ -809,10 +809,11 @@ function Find-Sha256 {
 }
 
 function Test-Sha256 {
-    <#  Throws if $Path doesn't match $Expected. With no checksum to go on
-        ($Expected = '') there is nothing to check, and it passes.  #>
+    <# Require a published digest before installing a downloaded dependency. #>
     param([string]$Path, [string]$Expected, [string]$What)
-    if (-not $Expected) { return }
+    if ($Expected -notmatch '^[0-9a-fA-F]{64}$') {
+        throw ("Could not obtain a published SHA-256 checksum for {0}. Try again when the checksum service is available." -f $What)
+    }
     $got = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($got -ne $Expected.ToLowerInvariant()) {
         throw ("The {0} download didn't match its published checksum, so it wasn't used. Please try again later." -f $What)
@@ -887,7 +888,12 @@ function Install-FFmpeg {
             }
             $out.Dispose(); $out = $null
             # gyan.dev publishes a .sha256 beside each build.
-            $sum = Find-Sha256 (Get-WebText ($url + '.sha256'))
+            if ($url -eq 'https://github.com/GyanD/codexffmpeg/releases/download/8.1.1/ffmpeg-8.1.1-essentials_build.zip') {
+                # SHA-256 from the fixed 8.1.1 GitHub release asset.
+                $sum = '6f58ce889f59c311410f7d2b18895b33c03456463486f3b1ebc93d97a0f54541'
+            } else {
+                $sum = Find-Sha256 (Get-WebText ($url + '.sha256'))
+            }
             Test-Sha256 -Path $zip -Expected $sum -What 'video engine'
             $downloaded = $true
         } catch {
@@ -1661,34 +1667,24 @@ function Get-VerticalGraph {
     param([string]$Style = 'crop', [double]$Position = 0.5)
     $pos = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.###}',
         [Math]::Max(0.0, [Math]::Min(1.0, $Position)))
+    # Convert non-square pixels to display geometry before cropping or fitting.
+    $inputFilter = "[0:v:0]scale=w='max(2,2*round(iw*if(gt(sar,0),sar,1)/2))':h=ih,setsar=1,"
     switch ($Style) {
         'blur' {
             # The background is blurred small, then scaled up: same look, a
             # fraction of the work.
-            return ('[0:v]split=2[bg][fg];' +
+            return ($inputFilter + 'split=2[bg][fg];' +
                 '[bg]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=10:2,scale=1080:1920[bgb];' +
                 '[fg]scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2[fgs];' +
                 '[bgb][fgs]overlay=(W-w)/2:(H-h)/2,setsar=1[v]')
         }
         'bars' {
-            return ('[0:v]scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2,' +
+            return ($inputFilter + 'scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2,' +
                 'pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1[v]')
         }
     }
-    return ("[0:v]crop=w='min(iw,ih*9/16)':h='min(ih,iw*16/9)':x='(iw-ow)*" + $pos +
+    return ($inputFilter + "crop=w='min(iw,ih*9/16)':h='min(ih,iw*16/9)':x='(iw-ow)*" + $pos +
         "':y='(ih-oh)/2',scale=1080:1920,setsar=1[v]")
-}
-
-function Get-FreeFileName {
-    <#  $Dir\$Base.$Ext, or "$Base (2).$Ext" and so on if that is taken.  #>
-    param([string]$Dir, [string]$Base, [string]$Ext)
-    $p = Join-Path $Dir ($Base + '.' + $Ext)
-    $n = 2
-    while (Test-Path -LiteralPath $p) {
-        $p = Join-Path $Dir ('{0} ({1}).{2}' -f $Base, $n, $Ext)
-        $n++
-    }
-    return $p
 }
 
 function Read-ProgressSeconds {
@@ -1730,7 +1726,6 @@ function New-VerticalJob {
     if ($OutDir) { New-Item -ItemType Directory -Force -Path $OutDir | Out-Null }
     $items = @()
     $total = 0.0
-    $taken = @{}
     foreach ($p in $Inputs) {
         $info = Get-VideoInfo -FFProbe $FFProbe -Path $p
         if ($info.Width -le 0) { throw ("This file has no picture to turn vertical:`r`n" + $info.Name) }
@@ -1747,10 +1742,8 @@ function New-VerticalJob {
         if (-not $dir) { $dir = Split-Path -Parent $info.Path }
         $base = (Get-OutputStem $info.Stem) + '_vertical'
         if ($s -gt 0 -or $len -lt $info.Duration - 0.5) { $base += '_' + (Format-MomentStamp $s) }
-        $out = Get-FreeFileName $dir $base 'mp4'
-        while ($taken.ContainsKey($out)) { $base += '_'; $out = Get-FreeFileName $dir $base 'mp4' }
-        $taken[$out] = $true
-        $items += [PSCustomObject]@{ Info = $info; Start = $s; Length = $len; Out = $out; Ok = $false; Actual = 0.0; Bytes = 0; Error = '' }
+        $out = Join-Path $dir ($base + '.mp4')
+        $items += [PSCustomObject]@{ Info = $info; Start = $s; Length = $len; Out = $out; Pending = ''; Ok = $false; Actual = 0.0; Bytes = 0; Error = '' }
         $total += $len
     }
     $crf = '21'; $preset = 'veryfast'
@@ -1772,7 +1765,8 @@ function Start-NextVertical {
     $it = $Job.Items[$Job.Index]
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $Job.ProgressFile = Join-Path $Job.WorkDir ('vertical_' + [Guid]::NewGuid().ToString('N') + '.txt')
-    $argList = @('-hide_banner', '-nostdin', '-y')
+    $it.Pending = Join-Path (Split-Path -Parent $it.Out) ('.vsplit-' + [Guid]::NewGuid().ToString('N') + '.mp4')
+    $argList = @('-hide_banner', '-nostdin', '-n')
     # Seeking before the input is exact when the picture is re-encoded.
     if ($it.Start -gt 0) { $argList += @('-ss', [string]::Format($inv, '{0:F3}', $it.Start)) }
     $argList += @('-i', $it.Info.Path,
@@ -1782,7 +1776,7 @@ function Start-NextVertical {
     if ($it.Info.HasAudio) { $argList += @('-map', '0:a:0', '-c:a', 'aac', '-b:a', '192k') }
     $argList += @('-c:v', 'libx264', '-preset', $Job.Preset, '-crf', $Job.Crf, '-pix_fmt', 'yuv420p',
         '-movflags', '+faststart',
-        '-progress', $Job.ProgressFile, '-loglevel', 'error', $it.Out)
+        '-progress', $Job.ProgressFile, '-loglevel', 'error', $it.Pending)
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $Job.FFmpeg
     $psi.Arguments = ConvertTo-ArgString $argList
@@ -1822,19 +1816,21 @@ function Complete-Vertical {
     try { $Job.Process.WaitForExit(10000) | Out-Null; $exit = $Job.Process.ExitCode } catch { }
     $err = ''
     try { if ($Job.ErrorTask -and $Job.ErrorTask.Wait(3000)) { $err = ([string]$Job.ErrorTask.Result).Trim() } } catch { }
-    if ($exit -eq 0 -and (Test-Path -LiteralPath $it.Out -PathType Leaf)) {
+    if ($exit -eq 0 -and (Test-Path -LiteralPath $it.Pending -PathType Leaf)) {
         try {
-            $vi = Get-VideoInfo -FFProbe $Job.FFProbe -Path $it.Out
+            $vi = Get-VideoInfo -FFProbe $Job.FFProbe -Path $it.Pending
             $it.Actual = $vi.Duration
             $it.Bytes = $vi.SizeBytes
             $it.Ok = ([Math]::Abs($vi.Duration - $it.Length) -le 1.0)
             if (-not $it.Ok) { $it.Error = ('it came out {0} instead of {1}' -f (Format-HMS $vi.Duration), (Format-HMS $it.Length)) }
-        } catch { $it.Error = 'the result could not be read back' }
+            if ($it.Ok) { $it.Out = Publish-Export -Source $it.Pending -Destination $it.Out }
+        } catch { $it.Ok = $false; $it.Error = $_.Exception.Message }
     } else {
         $it.Error = 'the video engine reported an error'
         if ($err) { $it.Error += ': ' + (($err -split "`r`n|`n")[0]) }
-        Remove-Item -LiteralPath $it.Out -Force -ErrorAction SilentlyContinue
     }
+    if (-not $it.Ok) { Remove-Item -LiteralPath $it.Pending -Force -ErrorAction SilentlyContinue }
+    $it.Pending = ''
     $Job.DoneSeconds = $Job.DoneSeconds + $it.Length
     Remove-Item -LiteralPath $Job.ProgressFile -Force -ErrorAction SilentlyContinue
     try { $Job.Process.Dispose() } catch { }
@@ -1846,12 +1842,11 @@ function Complete-Vertical {
 function Stop-VerticalJob {
     <#  Stops the run; the half-made copy is deleted, finished ones kept.  #>
     param([Parameter(Mandatory = $true)]$Job)
-    $wasRunning = $false
-    try { if ($Job.Process -and -not $Job.Process.HasExited) { $wasRunning = $true; $Job.Process.Kill() } } catch { }
+    try { if ($Job.Process -and -not $Job.Process.HasExited) { $Job.Process.Kill() } } catch { }
     try { if ($Job.Process) { $Job.Process.WaitForExit(5000) | Out-Null; $Job.Process.Dispose() } } catch { }
     $Job.Process = $null
-    if ($wasRunning -and $Job.Index -ge 0 -and $Job.Index -lt $Job.Total) {
-        Remove-Item -LiteralPath $Job.Items[$Job.Index].Out -Force -ErrorAction SilentlyContinue
+    if ($Job.Index -ge 0 -and $Job.Index -lt $Job.Total -and $Job.Items[$Job.Index].Pending) {
+        Remove-Item -LiteralPath $Job.Items[$Job.Index].Pending -Force -ErrorAction SilentlyContinue
     }
     if ($Job.ProgressFile) { Remove-Item -LiteralPath $Job.ProgressFile -Force -ErrorAction SilentlyContinue }
 }

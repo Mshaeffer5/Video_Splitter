@@ -197,6 +197,7 @@ $script:MoWeightsUsed = @{}
 $script:MoSignalsUsed = @()
 $script:MoTrSource    = ''
 $script:MoStartedAt   = [DateTime]::UtcNow
+$script:MoLastDir     = ''
 $script:MoLastFiles   = @()             # the video files the last cut made
 # The Explorer-style folder picker. Windows PowerShell 5.1's built-in folder
 # dialog is the old tree view, so this asks Windows for the same window that
@@ -1959,7 +1960,7 @@ $dlTimer.Add_Tick({
         $dlTimer.Stop()
         $exit = Get-YtDlpExitCode -Job $job
         if ($job.Phase -eq 'video') {
-            $script:Dl.Video = Find-DownloadedVideo -OutDir $job.OutDir -Url $job.Url -SinceUtc $job.StartedAt
+            $script:Dl.Video = Find-DownloadedVideo -OutDir $job.OutDir -Url $job.Url -ReportedPath $job.FinalPath
             if ($exit -ne 0 -or -not $script:Dl.Video) {
                 $why = Get-YtDlpError -Job $job
                 $script:Dl.Job = $null
@@ -2688,6 +2689,17 @@ function Complete-Run {
         }
         if ($audioProblems.Count -gt 0 -or -not $audioRes -or -not $audioRes.Ok) { $ok = $false }
     }
+    if ($ok) {
+        try {
+            $job.OutDir = Publish-Export -Source $job.StagingDir -Destination $job.Destination -Directory
+            $job.StagingDir = ''
+            $script:OutDir = $job.OutDir
+            $outBox.Text = $job.OutDir
+        } catch {
+            $ok = $false
+            $audioProblems += $_.Exception.Message
+        }
+    }
 
     $tail = ''
     if ($ok) {
@@ -2698,7 +2710,7 @@ function Complete-Run {
     }
 
     # Bring the video's stream data (stats, chat, captions) along with it.
-    if ($null -ne $res -and $res.Count -gt 0) {
+    if ($ok) {
         $copied = 0
         try { $copied = Copy-SidecarFiles -Info $script:Info -OutDir $job.OutDir } catch { }
         if ($copied -gt 0) { $tail += (' Copied {0} stream data file{1} in as well.' -f $copied, $(if ($copied -eq 1) { '' } else { 's' })) }
@@ -2715,8 +2727,8 @@ function Complete-Run {
 
     Show-Finished -Lines $lines -Ok $ok `
         -HeadOk $headOk `
-        -HeadBad 'Finished with problems - check the pieces before deleting the original.' `
-        -Tail $tail -HasFiles ($null -ne $res -and $res.Count -gt 0)
+        -HeadBad 'The split could not be verified or saved.' `
+        -Tail $tail -HasFiles $ok
 
     $script:Finishing = $false
 
@@ -2727,6 +2739,8 @@ function Complete-Run {
         if ($exit -ne 0) { $detail += "The video engine stopped with code $exit." }
         $ffErr = Get-SplitError -Job $job
         if ($ffErr) { $detail += $ffErr }
+        Remove-SplitJob -Job $job
+        $script:Job = $null
         if ($detail.Count -gt 0) {
             Show-Problem (($detail | Select-Object -First 6) -join "`r`n")
         }
@@ -2913,8 +2927,7 @@ function Set-TrSource {
     if ($infos.Count -eq 1) {
         $trDrop.Title.Text = $infos[0].Name
         $trDrop.Sub.Text = Get-InfoLine $infos[0]
-        $existing = (Get-TranscriptPaths $infos[0].Path).Json
-        if (Test-Path -LiteralPath $existing) {
+        if (Read-SavedTranscript $infos[0].Path) {
             $trDrop.Keys.Text = 'A transcript already sits beside it - transcribing again replaces it.'
         } else {
             $trDrop.Keys.Text = 'The transcript is saved beside it as .transcript.srt, .txt and .json.'
@@ -3440,7 +3453,12 @@ function Stop-MoWithProblem {
     param([string]$Message)
     $moTimer.Stop()
     if ($script:MoSignalJob) { try { $script:MoSignalJob.Cancel() } catch { }; $script:MoSignalJob = $null }
-    if ($script:MoClipJob) { Stop-ClipJob -Job $script:MoClipJob -CleanUp; $script:MoClipJob = $null }
+    if ($script:MoClipJob) {
+        Stop-ClipJob -Job $script:MoClipJob -CleanUp
+        Save-MoResults $script:MoClipJob
+        $moOpen.Visible = ($script:MoClipJob.Results.Count -gt 0)
+        $script:MoClipJob = $null
+    }
     Set-MoBusy 'idle'
     $moStatus.ForeColor = $Bad
     $moStatus.Text = 'Stopped before it could finish.'
@@ -3482,6 +3500,27 @@ function Get-MoCutVideos {
         ForEach-Object { Join-Path $Job.OutDir $_.Name })
 }
 
+function Save-MoResults {
+    param($Job)
+    $completed = @{}
+    foreach ($r in $Job.Results) {
+        if ($r.Ok) { $completed[$r.Number] = $r.Name }
+    }
+    $saved = @($Job.SelectedMoments | Where-Object { $completed.ContainsKey($_.Rank) })
+    $script:MoLastFiles = @(Get-MoCutVideos $Job)
+    $script:MoLastDir = $Job.OutDir
+    foreach ($m in $saved) {
+        $path = Join-Path $Job.OutDir $completed[$m.Rank]
+        $m | Add-Member -NotePropertyName SavedPath -NotePropertyValue $path -Force
+    }
+    if ($saved.Count) {
+        try {
+            [void](Export-MomentReport -Moments $saved -Info $Job.Info -OutDir $Job.OutDir `
+                -Weights $script:MoWeightsUsed -SignalsUsed $script:MoSignalsUsed -TranscriptSource $script:MoTrSource)
+        } catch { $Job.Failures += ('Could not save the moments report: ' + $_.Exception.Message) }
+    }
+}
+
 function Complete-MoCut {
     $job = $script:MoClipJob
     $moTimer.Stop()
@@ -3490,8 +3529,8 @@ function Complete-MoCut {
     if (-not $job) { return }
     $made = @($job.Results | Where-Object { $_.Ok }).Count
     $elapsed = ([DateTime]::UtcNow - $job.StartedAt).TotalSeconds
-    $script:MoLastFiles = @(Get-MoCutVideos $job)
-    $moOpen.Visible = $true
+    Save-MoResults $job
+    $moOpen.Visible = ($made -gt 0)
     if ($job.Failures.Count -eq 0 -and $made -eq $job.Total) {
         $moStatus.ForeColor = $Good
         $moStatus.Text = ('Done in {0}. {1} moment{2} cut, plus "best moments.txt" and ".csv".' -f `
@@ -3501,7 +3540,7 @@ function Complete-MoCut {
         $moStatus.Text = ('{0} of {1} moments were cut.' -f $made, $job.Total)
         if (-not $script:Closing) { Report-Problem (@($job.Failures | Select-Object -First 8) -join "`r`n") 'Best moments' }
     }
-    Add-PipeLog ('{0} moment{1} cut into {2}' -f $made, $(if ($made -eq 1) { '' } else { 's' }), $script:MoOutDir)
+    Add-PipeLog ('{0} moment{1} cut into {2}' -f $made, $(if ($made -eq 1) { '' } else { 's' }), $job.OutDir)
     Request-PipeStep 'mo-cut-done'
 }
 
@@ -3525,10 +3564,13 @@ function Start-MoCut {
             if (-not (Test-RoomOnDisk -NeedBytes $need -Dir $script:MoOutDir)) { return $false }
         }
 
+        [void][IO.Directory]::CreateDirectory($script:MoOutDir)
+        $stage = New-ExportStagingDirectory $script:MoOutDir
+        try { $runDir = Publish-Export $stage (Join-Path $script:MoOutDir 'Run') -Directory }
+        finally { if ([IO.Directory]::Exists($stage)) { [IO.Directory]::Delete($stage) } }
         $script:MoClipJob = New-ClipJob -FFmpeg $script:Tools.FFmpeg -Info $script:MoInfo `
-            -OutDir $script:MoOutDir -Clips $plan.Clips -WorkDir $script:WorkDir -Output $output
-        [void](Export-MomentReport -Moments $picked -Info $script:MoInfo -OutDir $script:MoOutDir `
-            -Weights $script:MoWeightsUsed -SignalsUsed $script:MoSignalsUsed -TranscriptSource $script:MoTrSource)
+            -OutDir $runDir -Clips $plan.Clips -WorkDir $script:WorkDir -Output $output
+        $script:MoClipJob | Add-Member -NotePropertyName SelectedMoments -NotePropertyValue $picked
     } catch {
         $script:MoClipJob = $null
         Report-Problem $_.Exception.Message "Couldn't start"
@@ -3604,8 +3646,8 @@ function Stop-MoRun {
     } elseif ($script:MoPhase -eq 'cutting' -and $script:MoClipJob) {
         $moTimer.Stop()
         $kept = @($script:MoClipJob.Results | Where-Object { $_.Ok }).Count
-        $script:MoLastFiles = @(Get-MoCutVideos $script:MoClipJob)
         Stop-ClipJob -Job $script:MoClipJob -CleanUp
+        Save-MoResults $script:MoClipJob
         $script:MoClipJob = $null
         Set-MoBusy 'idle'
         $moStatus.ForeColor = $Muted
@@ -3675,17 +3717,17 @@ function Move-MoEdge {
     $m = $sel.Moment
     $at = $m.ClipEnd + $By
     if ($Edge -eq 'start') { $at = $m.ClipStart + $By }
-    Set-MomentEdge -Rank $m.Rank -Edge $Edge -At $at
+    Set-MomentEdge -Moment $m -Edge $Edge -At $at
 }
 
 function Set-MomentEdge {
     <#  Puts one moment's start or end at $At seconds (kept at least 5 s
         long and inside the video), and updates its row. Used by the nudge
         buttons and by the player's "Start here" / "End here".  #>
-    param([int]$Rank, [string]$Edge, [double]$At)
-    if ($script:MoPhase -ne 'idle' -or -not $script:MoInfo) { return }
-    $m = @($script:MoMoments | Where-Object { $_.Rank -eq $Rank }) | Select-Object -First 1
-    if (-not $m) { return }
+    param($Moment, [string]$Edge, [double]$At)
+    if ($script:MoPhase -ne 'idle' -or -not $script:MoInfo -or $script:MoMoments -notcontains $Moment) { return }
+    $m = $Moment
+    $Rank = $m.Rank
     $dur = $script:MoInfo.Duration
     if ($Edge -eq 'start') {
         $m.ClipStart = [Math]::Max(0.0, [Math]::Min($m.ClipEnd - 5.0, $At))
@@ -3695,6 +3737,9 @@ function Set-MomentEdge {
     # The file on disk (if any) no longer matches.
     $m.File = ''
     $m.Audio = ''
+    if ($m.PSObject.Properties['SavedPath']) { $m.SavedPath = '' }
+    $m.Text = @()
+    Set-MomentText -Moments @($m) -Transcript (Get-MoTranscript)
     foreach ($item in $moList.Items) {
         if ([int]$item.Tag -ne $Rank) { continue }
         $item.SubItems[1].Text = ('{0} - {1}' -f (Format-TimeText $m.ClipStart), (Format-TimeText $m.ClipEnd))
@@ -3702,7 +3747,7 @@ function Set-MomentEdge {
     }
     $moStatus.ForeColor = $Muted
     $moStatus.Text = ('Moment {0} is now {1} - {2}.' -f $m.Rank, (Format-TimeText $m.ClipStart), (Format-TimeText $m.ClipEnd))
-    if ($script:Player -and $script:Player.Rank -eq $Rank) {
+    if ($script:Player -and $script:Player.Moment -eq $m -and $script:Player.Path -eq $script:MoInfo.Path) {
         $script:Player.Start = $m.ClipStart
         $script:Player.End = $m.ClipEnd
         Update-PlayerLabel
@@ -3771,7 +3816,7 @@ $moOutBtn.Add_Click({
 
 $moAll.Add_Click({ foreach ($i in $moList.Items) { $i.Checked = $true } })
 $moNone.Add_Click({ foreach ($i in $moList.Items) { $i.Checked = $false } })
-$moOpen.Add_Click({ Open-InExplorer $script:MoOutDir })
+$moOpen.Add_Click({ Open-InExplorer $script:MoLastDir })
 $moToVt.Add_Click({
     $files = @($script:MoLastFiles | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
     if ($files.Count -eq 0 -or $script:VtJob) { return }
@@ -3840,6 +3885,9 @@ function Update-PlayerLabel {
     if ($p.End -gt $p.Start) {
         $what += ('     {0} - {1}  ({2})' -f (Format-TimeText $p.Start), (Format-TimeText $p.End), (Format-HMS ($p.End - $p.Start)))
     }
+    $canEdit = $p.Moment -and $p.Path -eq $script:MoInfo.Path -and $script:MoPhase -eq 'idle' -and $script:MoMoments -contains $p.Moment
+    $p.BtnStart.Enabled = $canEdit
+    $p.BtnEnd.Enabled = $canEdit
     $p.Label.Text = $what + ('     now at {0}' -f (Format-TimeText $pos))
     $playing = $false
     try { $playing = ([int]$p.Wmp.playState -eq 3) } catch { }
@@ -3910,7 +3958,7 @@ function New-PlayerWindow {
     $p = [PSCustomObject]@{
         Form = $f; Ax = $ax; Wmp = $null; Timer = $timer; Label = $lbl; Loop = $loop
         BtnPause = $bPause; BtnStart = $bStart; BtnEnd = $bEnd
-        Path = ''; Start = 0.0; End = 0.0; Rank = 0; Title = ''; Seeked = $true
+        Path = ''; Start = 0.0; End = 0.0; Moment = $null; Title = ''; Seeked = $true
     }
 
     $bReplay.Add_Click({
@@ -3921,14 +3969,14 @@ function New-PlayerWindow {
     $bBack.Add_Click({ Move-PlayerBy -5 })
     $bFwd.Add_Click({ Move-PlayerBy 5 })
     $bStart.Add_Click({
-        $p = $script:Player; if (-not $p -or $p.Rank -le 0) { return }
-        $pos = 0.0; try { $pos = [double]$p.Wmp.controls.currentPosition } catch { }
-        Set-MomentEdge -Rank $p.Rank -Edge 'start' -At $pos
+        $p = $script:Player; if (-not $p -or -not $p.Moment -or $p.Path -ne $script:MoInfo.Path) { return }
+        try { $pos = [double]$p.Wmp.controls.currentPosition } catch { return }
+        Set-MomentEdge -Moment $p.Moment -Edge 'start' -At $pos
     })
     $bEnd.Add_Click({
-        $p = $script:Player; if (-not $p -or $p.Rank -le 0) { return }
-        $pos = 0.0; try { $pos = [double]$p.Wmp.controls.currentPosition } catch { }
-        Set-MomentEdge -Rank $p.Rank -Edge 'end' -At $pos
+        $p = $script:Player; if (-not $p -or -not $p.Moment -or $p.Path -ne $script:MoInfo.Path) { return }
+        try { $pos = [double]$p.Wmp.controls.currentPosition } catch { return }
+        Set-MomentEdge -Moment $p.Moment -Edge 'end' -At $pos
     })
     $bOpen.Add_Click({
         $p = $script:Player; if (-not $p) { return }
@@ -4008,10 +4056,10 @@ function Move-PlayerBy {
 
 function Show-Player {
     <#  Plays $Path in the in-app player, from $Start to $End when given
-        (0 and 0 = the whole file). $Rank ties it to a Best moments row, which
+        (0 and 0 = the whole file). $Moment ties it to a Best moments row, which
         turns on "Start here" / "End here". Returns $false if the player
         can't be used here, so the caller falls back to the default player.  #>
-    param([string]$Path, [double]$Start = 0, [double]$End = 0, [string]$Title = '', [int]$Rank = 0)
+    param([string]$Path, [double]$Start = 0, [double]$End = 0, [string]$Title = '', $Moment = $null)
     if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
     if (-not (Initialize-PlayerType)) { return $false }
     try {
@@ -4020,11 +4068,11 @@ function Show-Player {
         $p.Path = $Path
         $p.Start = [Math]::Max(0.0, $Start)
         $p.End = $End
-        $p.Rank = $Rank
+        $p.Moment = $Moment
         $p.Title = $(if ($Title) { $Title } else { [System.IO.Path]::GetFileName($Path) })
         $p.Seeked = $false
-        $p.BtnStart.Visible = ($Rank -gt 0)
-        $p.BtnEnd.Visible = ($Rank -gt 0)
+        $p.BtnStart.Visible = ($null -ne $Moment)
+        $p.BtnEnd.Visible = ($null -ne $Moment)
         $p.Form.Text = ('{0} - Video Splitter player' -f [System.IO.Path]::GetFileName($Path))
         $p.Wmp.URL = $Path
         $p.Timer.Start()
@@ -4058,14 +4106,11 @@ function Show-MomentPreview {
     $m = @($script:MoMoments | Where-Object { $_.Rank -eq $rank }) | Select-Object -First 1
     if (-not $m) { return }
     $moStatus.ForeColor = $Muted
-    if (Show-Player -Path $script:MoInfo.Path -Start $m.ClipStart -End $m.ClipEnd -Title ('Moment {0}' -f $rank) -Rank $rank) {
+    if (Show-Player -Path $script:MoInfo.Path -Start $m.ClipStart -End $m.ClipEnd -Title ('Moment {0}' -f $rank) -Moment $m) {
         $moStatus.Text = ('Playing moment {0}. "Start here" and "End here" in the player move its edges.' -f $rank)
         return
     }
-    if ($m.File -and $script:MoOutDir) {
-        $made = Join-Path $script:MoOutDir $m.File
-        if (Test-Path -LiteralPath $made) { Open-WithDefaultApp $made; return }
-    }
+    if ($m.SavedPath -and (Test-Path -LiteralPath $m.SavedPath)) { Open-WithDefaultApp $m.SavedPath; return }
     if ($script:MoPhase -ne 'idle') { return }
     $inv = [Globalization.CultureInfo]::InvariantCulture
     New-Item -ItemType Directory -Force -Path $script:WorkDir | Out-Null
@@ -4224,7 +4269,7 @@ function Move-PipeNext {
     $p.Index++
     if ($p.Index -ge $p.Files.Count) { Complete-Pipeline; return }
     $v = $p.Files[$p.Index]
-    $hasTranscript = Test-Path -LiteralPath (Get-TranscriptPaths $v).Json -PathType Leaf
+    $hasTranscript = $p.DoTr -and ($null -ne (Read-SavedTranscript $v -RequireOutputs))
     if ($p.DoTr -and -not $hasTranscript) {
         $p.Stage = 'tr'
         Set-PipeStatus 'transcribing'
@@ -4792,7 +4837,7 @@ $form.Add_FormClosing({
         $script:TrStopAsked = $true
         if ($script:TrJob) { try { Stop-TranscribeJob -Job $script:TrJob } catch { }; $script:TrJob = $null }
         if ($script:MoSignalJob) { try { $script:MoSignalJob.Cancel() } catch { }; $script:MoSignalJob = $null }
-        if ($script:MoClipJob) { try { Stop-ClipJob -Job $script:MoClipJob -CleanUp } catch { }; $script:MoClipJob = $null }
+        if ($script:MoClipJob) { Stop-MoRun }
         if ($script:VtJob) { try { Stop-VerticalJob -Job $script:VtJob } catch { }; $script:VtJob = $null }
     } elseif (-not $script:Finishing) {
         $script:Closing = $true
