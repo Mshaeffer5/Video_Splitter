@@ -70,7 +70,9 @@ SPLIT - EVEN PIECES
 Set a number and go. You get MyVideo_part01.mp4 through _part10.mp4, plus
 a summary of each piece's length and size so you can see they add up.
 
-Every piece runs straight into the next, so nothing is left out.
+Every piece runs straight into the next. After the app checks the complete
+set, Open folder takes you to it. If that folder name is already taken,
+the new set gets its own numbered folder, such as "MyVideo (2)".
 
 
 SPLIT - TIMESTAMP CLIPS
@@ -220,7 +222,9 @@ any point.
 Long recordings are heard in 30-minute pieces, each running 30 seconds
 into the next, so a sentence that crosses the join comes out whole.
 
-You get three files beside the video or audio file:
+The transcript uses the full media filename. For example, recording.mp4
+gets recording.mp4.transcript.srt, and recording.mov gets its own set.
+Earlier transcripts still load when their JSON names the matching media.
 
     .transcript.txt     [1:23:45] what was said - easy to read or search
     .transcript.srt     subtitles, for any video player
@@ -329,8 +333,8 @@ The folder also gets "best moments.txt" and "best moments.csv": every
 moment's times, score, reason and signal values - and, if there is a
 transcript, what was said during it. Transcribe first and the .txt is
 enough for someone (or Claude) to judge which moments are really the
-funniest without watching them. Cutting again into the same folder keeps
-the earlier report, renamed with its date, since its clips stay too.
+funniest without watching them. Each cut saves its clips and reports in
+its own Run, Run (2), or subsequent folder inside the chosen destination.
 
 "Make vertical..." (it appears once moments are cut) sends the cut clips
 to the Vertical tab.
@@ -425,10 +429,8 @@ Speed depends on your disk, not your processor. Saving to a different
 drive than the source is the single easiest way to make it faster -
 often close to twice as fast on a spinning hard drive.
 
-Nothing of yours gets overwritten. Output files are named after the
-source with _partNN, _clipNN or _momentNN added, and only files matching that exact
-pattern are ever cleared away. A file of your own that happens to sit in
-the same folder is left alone.
+Even pieces and Best moments keep earlier runs in their own folders.
+Timestamp clips ask before replacing files with the same names.
 
 What goes into the MP4s. The picture, every soundtrack, and subtitles if
 they are already in MP4's own format. Phone and camera timecode tracks,
@@ -456,6 +458,10 @@ The download fails
     Check your internet connection and click the button again. If your
     network blocks it, you can install FFmpeg yourself and drop
     ffmpeg.exe and ffprobe.exe into: app\ffmpeg\bin
+
+A download cannot be verified
+    The app needs the publisher's SHA-256 checksum to install a download.
+    If the checksum service is unavailable, try again later.
 
 A download says it didn't match its checksum
     The file arrived damaged, or changed on the server while it was
